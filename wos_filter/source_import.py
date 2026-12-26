@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ._vendor import xlrd
 from .models import ParsedWos, WosRecord
+from .scopus_references import parse_scopus_references
 from .wos import parse_wos_file, read_text_safely
 
 
@@ -35,6 +36,8 @@ _NBIB = re.compile(r"^([A-Z0-9]{2,4})\s*-\s?(.*)$")
 _REFWORKS = re.compile(r"^([A-Z][A-Z0-9]|vo)\s+(.+)$")
 _DOI = re.compile(r"10\.\d{4,9}/[^\s\[\]<>;,]+", re.IGNORECASE)
 _YEAR = re.compile(r"\b(?:18|19|20|21)\d{2}\b")
+# Bibliographic reference lists can exceed Python's conservative CSV default.
+csv.field_size_limit(max(csv.field_size_limit(), 16 * 1024 * 1024))
 
 
 def _year(value: str) -> str:
@@ -61,6 +64,18 @@ def _first(fields: dict[str, list[str]], *names: str) -> str:
 
 def _split_semicolons(value: str) -> list[str]:
     return [part.strip() for part in re.split(r"[;；]", value) if part.strip()]
+
+
+def _strip_affiliation_author(address: str, authors: str) -> str:
+    compact = lambda value: re.sub(r"[\s.,-]+", "", value.casefold())
+    names = {compact(value) for value in _split_semicolons(authors)}
+    first, comma, rest = address.partition(",")
+    if comma and compact(first) in names:
+        return rest.strip()
+    second, second_comma, tail = rest.partition(",")
+    if second_comma and compact(first + second) in names:
+        return tail.strip()
+    return re.sub(r"^[^,;]+,\s*(?:[A-Z]\.?\s*){1,8},\s*", "", address)
 
 
 def _add(fields: dict[str, list[str]], tag: str, value: str | list[str]) -> None:
@@ -98,14 +113,68 @@ def _table_record(row: dict[str, str], path: Path, index: int, source: str,
     return _synthetic_record(fields, path, index, source, format_id)
 
 
+def _scopus_metadata(record: WosRecord, references: list[str], reference_field: str,
+                     *, abbreviation: str = "", abbreviation_field: str = "",
+                     identifier: str = "", identifier_field: str = "",
+                     identifier_original: str = "", doi_original: str = "", doi_field: str = "") -> WosRecord:
+    """Attach final references plus reversible source fields to a Scopus record."""
+    provenance = record.field_provenance
+    common = {"source_file": record.source_file, "source_index": record.source_index}
+    entries = []
+    original_fields = []
+    for original_index, raw in enumerate(references, 1):
+        parsed = parse_scopus_references(raw)
+        original_fields.append({**common, "source_field": reference_field,
+                                "source_field_index": original_index, "value": raw})
+        for entry in parsed.entries:
+            entries.append({**common, "source_field": reference_field,
+                            "source_field_index": original_index,
+                            "value": entry.value, "original_reference": entry.raw,
+                            "conversion_status": entry.status, "reason": entry.reason,
+                            "source_start": entry.start, "source_end": entry.end,
+                            "parser": "scopus_references_v1", "parsed_metadata": entry.metadata})
+    values = [item["value"] for item in entries]
+    if values:
+        record.fields["CR"] = values
+    else:
+        record.fields.pop("CR", None)
+    record.fields["NR"] = [str(len(values))]
+    provenance["CR"] = entries
+    provenance["SCOPUS_REFERENCES"] = original_fields
+    provenance["NR"] = [{**common, "source_field": "CR", "value": str(len(values)),
+                         "derivation": "count_of_final_reference_entries", "official": False}]
+    if abbreviation.strip():
+        record.fields["J9"] = [abbreviation.strip()]
+        provenance["J9"] = [{**common, "source_field": abbreviation_field,
+                             "value": abbreviation.strip(), "original_value": abbreviation,
+                             "derivation": "original_source_abbreviation"}]
+    if identifier:
+        value = identifier.strip()
+        normalized = value if value.upper().startswith("SCOPUS:") else "SCOPUS:" + value
+        record.fields["UT"] = [normalized]
+        provenance["UT"] = [{**common, "source_field": identifier_field,
+                             "value": normalized, "original_value": identifier}]
+    elif record.text("UT") and identifier_original:
+        provenance["UT"] = [{**common, "source_field": identifier_field,
+                             "value": record.text("UT"), "original_value": identifier_original}]
+    if doi_original:
+        provenance["DI"] = [{**common, "source_field": doi_field,
+                             "value": record.text("DI"), "original_value": doi_original}]
+    _add(record.fields, "DB", "Scopus")
+    record.raw_block = _synthetic_record(record.fields, Path(record.source_file),
+                                        record.source_index, "scopus", record.source_format).raw_block
+    return record
+
+
 _WOS_CODE_MAP = {key: key for key in (
-    "PT", "AU", "AF", "TI", "SO", "LA", "DT", "DE", "ID", "AB", "C1", "C3",
+    "PT", "AU", "AF", "TI", "SO", "J9", "JI", "LA", "DT", "DE", "ID", "AB", "C1", "C3",
     "RP", "FU", "FX", "CR", "NR", "TC", "Z9", "SN", "EI", "PY", "VL",
     "IS", "BP", "EP", "AR", "DI", "WC", "SC", "UT", "PM",
 )}
 _WOS_XLS_MAP = {
     "Publication Type": "PT", "Authors": "AU", "Author Full Names": "AF",
     "Article Title": "TI", "Source Title": "SO", "Language": "LA",
+    "Journal Abbreviation": "J9", "Journal ISO Abbreviation": "JI",
     "Document Type": "DT", "Author Keywords": "DE", "Keywords Plus": "ID",
     "Abstract": "AB", "Addresses": "C1", "Affiliations": "C3",
     "Reprint Addresses": "RP", "Funding Orgs": "FU", "Funding Text": "FX",
@@ -250,7 +319,18 @@ def _ris_record(item: dict[str, list[str]], path: Path, index: int, source: str,
         cited = re.search(r"Cited By\s*:\s*([\d,]+)", notes, re.I)
         if cited:
             _add(fields, "TC", cited.group(1).replace(",", ""))
-    return _synthetic_record(fields, path, index, source, kind)
+    record = _synthetic_record(fields, path, index, source, kind)
+    if source == "scopus":
+        identifier = _first(item, "AN")
+        if not re.fullmatch(r"(?:SCOPUS:)?(?:2-s2\.0-)?\d+", identifier, re.I):
+            identifier = ""
+        return _scopus_metadata(
+            record, _values(item, "CR"), "CR",
+            abbreviation=_first(item, "JA", "J2"),
+            abbreviation_field="JA" if _first(item, "JA") else "J2",
+            identifier=identifier, identifier_field="AN" if identifier else "UR",
+            identifier_original=_first(item, "UR"), doi_original=_first(item, "DO"), doi_field="DO")
+    return record
 
 
 def _bib_entries(text: str) -> list[tuple[str, dict[str, str]]]:
@@ -325,6 +405,9 @@ def _bib_record(citekey: str, item: dict[str, str], path: Path, index: int,
                "IS": ("number",), "BP": ("pages",), "DT": ("type",),
                "LA": ("language",), "WC": ("web-of-science-categories",),
                "CR": ("cited-references",)}
+    if source == "wos":
+        mapping.update({"J9": ("journal-abbreviation",), "JI": ("journal-iso",),
+                        "NR": ("number-of-cited-references",)})
     for target, names in mapping.items():
         _add(fields, target, next((item[name] for name in names if item.get(name)), ""))
     _add(fields, "AU", [part.strip() for part in re.split(r"\s+and\s+", item.get("author", ""), flags=re.IGNORECASE) if part.strip()])
@@ -344,7 +427,22 @@ def _bib_record(citekey: str, item: dict[str, str], path: Path, index: int,
         match = re.search(r"/publications/(\d+)", item.get("url", ""))
         if match:
             _add(fields, "UT", "SCOPUS:" + match.group(1))
-    return _synthetic_record(fields, path, index, source, "bibtex")
+    record = _synthetic_record(fields, path, index, source, "bibtex")
+    if source == "scopus":
+        reference_name = next((name for name in ("references", "cited-references") if name in item), "references")
+        abbreviation_name = next((name for name in ("abbreviated-source-title", "abbreviated_source_title",
+                                                    "journal-iso", "journalabbreviation", "shortjournal")
+                                  if item.get(name)), "")
+        identifier_name = next((name for name in ("eid", "scopus-id", "unique-id") if item.get(name)), "")
+        identifier = item.get(identifier_name, "")
+        if not re.fullmatch(r"(?:SCOPUS:)?(?:2-s2\.0-)?\d+", identifier, re.I):
+            identifier = ""
+        return _scopus_metadata(
+            record, [item[reference_name]] if reference_name in item else [], reference_name,
+            abbreviation=item.get(abbreviation_name, ""), abbreviation_field=abbreviation_name,
+            identifier=identifier, identifier_field=identifier_name if identifier else "url",
+            identifier_original=item.get("url", ""), doi_original=item.get("doi", ""), doi_field="doi")
+    return record
 
 
 def _scopus_plain(text: str, path: Path) -> list[WosRecord]:
@@ -368,9 +466,19 @@ def _scopus_plain(text: str, path: Path) -> list[WosRecord]:
         if year_match:
             _add(fields, "PY", year_match.group(1))
             _add(fields, "SO", re.split(r",\s*(?:\d|art\.)", year_match.group(2), maxsplit=1)[0])
-        tags = {key: next((line[len(key) + 2:].strip() for line in lines if line.startswith(key + ": ")), "")
-                for key in ("DOI", "ABSTRACT", "AUTHOR KEYWORDS", "INDEX KEYWORDS",
-                            "AFFILIATIONS", "DOCUMENT TYPE", "EID", "CITED BY")}
+        tag_names = ("DOI", "ABSTRACT", "AUTHOR KEYWORDS", "INDEX KEYWORDS", "AFFILIATIONS",
+                     "DOCUMENT TYPE", "EID", "CITED BY", "REFERENCES", "ABBREVIATED SOURCE TITLE")
+        tags = dict.fromkeys(tag_names, "")
+        previous = ""
+        for line in block:
+            key, separator, value = line.partition(": ")
+            if separator and key.strip() in tags:
+                previous = key.strip()
+                tags[previous] = value.strip()
+            elif re.match(r"^[A-Z][A-Z ]+: ", line):
+                previous = ""
+            elif previous and line.strip():
+                tags[previous] += "\n" + line.strip()
         _add(fields, "DI", _doi(tags["DOI"]))
         _add(fields, "AB", tags["ABSTRACT"])
         _add(fields, "DE", _split_semicolons(tags["AUTHOR KEYWORDS"]))
@@ -380,7 +488,11 @@ def _scopus_plain(text: str, path: Path) -> list[WosRecord]:
         _add(fields, "UT", "SCOPUS:" + tags["EID"])
         if re.fullmatch(r"[\d,]+", tags["CITED BY"]):
             _add(fields, "TC", tags["CITED BY"].replace(",", ""))
-        records.append(_synthetic_record(fields, path, index, "scopus", "scopus_plain"))
+        record = _synthetic_record(fields, path, index, "scopus", "scopus_plain")
+        records.append(_scopus_metadata(
+            record, [tags["REFERENCES"]] if tags["REFERENCES"] else [], "REFERENCES",
+            abbreviation=tags["ABBREVIATED SOURCE TITLE"], abbreviation_field="ABBREVIATED SOURCE TITLE",
+            identifier=tags["EID"], identifier_field="EID", doi_original=tags["DOI"], doi_field="DOI"))
     return records
 
 
@@ -401,14 +513,28 @@ def _csv_records(text: str, path: Path, source: str) -> list[WosRecord]:
         return records
     mapping = {"Title": "TI", "Authors": "AU", "Year": "PY", "Source title": "SO",
                "Author Keywords": "DE", "Index Keywords": "ID", "Abstract": "AB",
-               "Authors with affiliations": "C1", "DOI": "DI", "EID": "UT",
+               "DOI": "DI", "EID": "UT", "Link": "UR",
+               "Correspondence Address": "RP", "Page start": "BP", "Page end": "EP",
+               "PubMed ID": "PM", "Language of Original Document": "LA",
                "Document Type": "DT", "Volume": "VL", "Issue": "IS", "Cited by": "TC"}
     records = []
     for index, row in enumerate(rows, 1):
         mapped = _table_record(row, path, index, source, "scopus_csv", mapping)
-        if mapped.fields.get("UT"):
-            mapped.fields["UT"][0] = "SCOPUS:" + mapped.fields["UT"][0]
-            mapped.raw_block = _synthetic_record(mapped.fields, path, index, source, "scopus_csv").raw_block
+        addresses = _split_semicolons(row.get("Affiliations") or "")
+        if not addresses:
+            addresses = [_strip_affiliation_author(address, row.get("Authors") or "")
+                         for address in _split_semicolons(row.get("Authors with affiliations") or "")]
+        _add(mapped.fields, "C1", addresses)
+        abbreviation_name = next((name for name in ("Abbreviated Source Title", "Abbreviated source title",
+                                                    "Source Title Abbreviation", "Source title abbreviation")
+                                  if (row.get(name) or "").strip()), "")
+        _scopus_metadata(mapped, [row.get("References") or ""], "References",
+                         abbreviation=row.get(abbreviation_name) or "", abbreviation_field=abbreviation_name,
+                         identifier=row.get("EID") or "", identifier_field="EID")
+        if row.get("DOI"):
+            mapped.field_provenance["DI"] = [{"source_file": mapped.source_file, "source_index": index,
+                                              "source_field": "DOI", "original_value": row["DOI"],
+                                              "value": mapped.text("DI")}]
         records.append(mapped)
     return records
 
@@ -417,6 +543,14 @@ def _detect_text(text: str, path: Path) -> tuple[str, str]:
     head = text.lstrip("\ufeff\r\n \t")[:4096]
     if re.search(r"(?m)^FN\s+Clarivate", head) or ("\nVR " in head and "\nPT " in head):
         return "wos", "wos_tagged"
+    # Split exports can omit FN/VR. Long abstracts may push ER beyond the preview.
+    if head.startswith("PT "):
+        block = text.lstrip("\ufeff\r\n \t")
+        end = re.compile(r"(?m)^(?:ER *|PT .+)$").search(block, 3)
+        if end and end[0].startswith("ER"):
+            tags = set(re.findall(r"(?m)^([A-Z0-9]{2}) +\S", block[:end.start()]))
+            if "TI" in tags and tags.intersection({"AU", "SO", "UT", "PY", "DI"}):
+                return "wos", "wos_tagged"
     if re.search(r"(?m)^PMID\s*-\s*\d+", head):
         return "pubmed", "pubmed_nbib"
     if re.search(r"(?m)^TY\s+-\s*", head):
@@ -437,7 +571,13 @@ def _detect_text(text: str, path: Path) -> tuple[str, str]:
     if head.startswith("Scopus\nEXPORT DATE:"):
         return "scopus", "bibtex" if re.search(r"(?m)^@\w+\s*[{(]", text[:20000]) else "scopus_plain"
     if re.search(r"(?m)^@\w+\s*[{(]", head):
-        return ("wos" if "WOS:" in head or "Unique-ID" in text[:20000] else "bibtex"), "bibtex"
+        if re.search(r"(?im)^\s*source\s*=\s*[{'\"]?\s*scopus\b", text[:20000]):
+            return "scopus", "bibtex"
+        if "WOS:" in head or re.search(r"(?im)^\s*unique-id\s*=\s*[{'\"]?\s*WOS:", text[:20000]):
+            return "wos", "bibtex"
+        if "scopus.com/" in text[:20000].casefold():
+            return "scopus", "bibtex"
+        return "bibtex", "bibtex"
     first = text.splitlines()[0].lstrip("\ufeff") if text.splitlines() else ""
     if "\t" in first:
         headers = first.split("\t")
@@ -469,6 +609,8 @@ def import_one(path: str | Path) -> tuple[list[WosRecord], ImportFileSummary, li
     if kind == "wos_tagged":
         parsed = parse_wos_file(path)
         records, warnings = parsed.records, parsed.warnings
+        kinds = {record.source_kind for record in records}
+        source = next(iter(kinds)) if len(kinds) == 1 else "mixed"
     elif kind in {"wos_tsv", "wos_xls"}:
         records = _read_wos_table(path, text, kind == "wos_xls")
     elif kind == "pubmed_nbib":

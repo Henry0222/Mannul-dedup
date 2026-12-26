@@ -18,7 +18,7 @@ from .models import Classification, WosRecord
 
 
 API_URL = "https://api.deepseek.com/chat/completions"
-DEFAULT_MODEL = "deepseek-v4-flash"
+DEFAULT_MODEL = "deepseek-flash"
 PROMPT_VERSION = "wos-relevance-v1.1"
 API_KEY_FILENAME = "api_key.txt"
 API_KEY_ENV = "DEEPSEEK_API_KEY"

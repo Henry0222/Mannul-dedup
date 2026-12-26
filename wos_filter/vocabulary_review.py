@@ -8,8 +8,9 @@ from pathlib import Path
 
 from .models import WosRecord
 from .institution_fields import institution_terms
-from .address_fields import country_address_terms
-from .vocabulary import KINDS, _compile, _key, _parts, keyword_canonical, keyword_scope_change, merge_vocabulary
+from .address_fields import country_address_terms, institution_address_terms, record_address_terms
+from .vocabulary import (KINDS, _author_boundary_collision, _compile, _key, _parts,
+                         keyword_canonical, keyword_scope_change, merge_vocabulary)
 
 
 LABELS = {"countries": "国家", "organizations": "机构", "authors": "作者",
@@ -31,6 +32,9 @@ def _rules(spec: dict, kind: str) -> list[dict]:
         return spec.setdefault("rules", [])
     if "objectType" in spec:
         existing = {"objectType": spec.pop("objectType"), "rules": spec.pop("rules", [])}
+        for field in ("exclude", "exclusionKeys"):
+            if field in spec:
+                existing[field] = spec.pop(field)
         spec["projects"] = [existing, {"objectType": kind, "rules": []}]
         return spec["projects"][-1]["rules"]
     return spec.setdefault(kind, [])
@@ -46,12 +50,10 @@ def _observed(records: list[WosRecord], kind: str) -> Counter[str]:
         elif kind == "journals":
             terms = [value.strip() for tag in ("SO", "JI", "J9") for value in record.values(tag)]
         elif kind == "organizations":
-            terms = institution_terms(record)
-            terms += [value.split("]", 1)[-1].split(",", 1)[0].strip()
-                      for value in record.values("C1")]
+            terms = [*institution_terms(record), *institution_address_terms(record)]
         else:
             terms = [value.strip() for value in record.values("CO")]
-            terms += [term for value in record.values("C1") for term in country_address_terms(value)]
+            terms += [term for value in record_address_terms(record) for term in country_address_terms(value)]
         found.update(_key(term) for term in terms if term)
     return found
 
@@ -61,6 +63,7 @@ def list_merge_pairs(records: list[WosRecord], spec: dict, report: dict, kind: s
     if kind not in KINDS:
         raise ValueError("未知词汇类别。")
     observed = _observed(records, kind)
+    mapping = _compile(spec).get(kind, ({}, set()))[0]
     ai_sources = {(_key(str(row.get("target", ""))), _key(str(row.get("variant", "")))): row
                   for row in spec.get("aiPairSources", [])
                   if isinstance(row, dict) and row.get("kind") == kind}
@@ -78,10 +81,13 @@ def list_merge_pairs(records: list[WosRecord], spec: dict, report: dict, kind: s
                         "occurrences": observed[_key(variant)],
                     }
     for rule in _rules(deepcopy(spec), kind):
-        target = str(rule.get("target", rule.get("primaryOutputText", ""))).strip()
+        original_target = str(rule.get("target", rule.get("primaryOutputText", ""))).strip()
+        target = mapping.get(_key(original_target), original_target)
         variants = rule.get("variants")
         if variants is None:
-            variants = [rule.get("primaryKey", target), *rule.get("secondaryKeys", [])]
+            variants = [rule.get("primaryKey", original_target), *rule.get("secondaryKeys", [])]
+        if original_target != target:
+            variants = [original_target, *variants]
         for variant in variants:
             variant = str(variant).strip()
             if variant and variant != target:
@@ -89,39 +95,79 @@ def list_merge_pairs(records: list[WosRecord], spec: dict, report: dict, kind: s
                 reason = str(ai.get("reason") or "AI 建议") if ai else "项目规则"
                 if ai and kind == "keywords" and keyword_scope_change(target, variant):
                     reason = "待核查：疑似上下位或限定词关系；" + reason
+                blocked = kind == "authors" and _author_boundary_collision(target, variant)
+                if blocked:
+                    reason = "已阻止：姓名边界冲突，姓氏与名字的字母分配不同"
                 rows[(_key(target), variant)] = {
                     "target": target, "variant": variant, "origin": "DeepSeek" if ai else "人工",
                     "reason": reason,
                     "occurrences": observed[_key(variant)],
+                    "blocked": blocked,
                 }
     return sorted(rows.values(), key=lambda row: (row["target"].casefold(), row["variant"].casefold()))
 
 
+def _flatten_rules(rules: list[dict], kind: str) -> list[dict]:
+    """Represent valid imported chains as disjoint groups at their final target."""
+    mapping = _compile({kind: rules}).get(kind, ({}, set()))[0]
+    groups: dict[str, dict] = {}
+    for rule in rules:
+        target = str(rule.get("target", rule.get("primaryOutputText", ""))).strip()
+        canonical = mapping[_key(target)]
+        group = groups.setdefault(_key(canonical), {"target": canonical, "variants": []})
+        variants = rule.get("variants")
+        if variants is None:
+            variants = [rule.get("primaryKey", target), *rule.get("secondaryKeys", [])]
+        for value in [target, *variants]:
+            value = value.strip()
+            if value != canonical and value not in group["variants"]:
+                group["variants"].append(value)
+    return list(groups.values())
+
+
 def upsert_pair(spec: dict, kind: str, target: str, variant: str) -> dict:
-    """Set one pair, moving a variant away from any conflicting explicit rule."""
+    """Move one alias, or merge its complete group when it is a canonical term."""
     target, variant = target.strip(), variant.strip()
     if kind not in KINDS or not target or not variant or target == variant:
         raise ValueError("请选择类别并填写两个不同的词语。")
     if any(char in target + variant for char in "\t\r\n;；\x00"):
         raise ValueError("词语不能包含制表符、换行或分号。")
+    if kind == "authors" and _author_boundary_collision(target, variant):
+        raise ValueError("姓名边界冲突：不能把姓氏的字母移入名字或把名字的字母移入姓氏。")
     result = deepcopy(spec)
     result["aiPairSources"] = [row for row in result.get("aiPairSources", [])
                                if not (row.get("kind") == kind and _key(row.get("variant", "")) == _key(variant))]
     rules = _rules(result, kind)
-    for rule in rules:
-        values = rule.get("variants")
-        if values is None:
-            values = [rule.get("primaryKey", rule.get("target", "")), *rule.get("secondaryKeys", [])]
-        rule["variants"] = [value for value in values if _key(value) != _key(variant)]
-        rule["target"] = rule.get("target", rule.get("primaryOutputText", ""))
-        for old in ("primaryOutputText", "primaryKey", "secondaryKeys"):
-            rule.pop(old, None)
-    rules[:] = [rule for rule in rules if rule["variants"]]
-    existing = next((rule for rule in rules if _key(rule["target"]) == _key(target)), None)
-    if existing is None:
-        rules.append({"target": target, "variants": [variant]})
+    canonical_keys = {_key(str(rule.get("target", rule.get("primaryOutputText", "")))) for rule in rules}
+    rules[:] = _flatten_rules(rules, kind)
+    target_key, variant_key = _key(target), _key(variant)
+    belongs = lambda rule, key: key in {_key(rule["target"]), *(_key(value) for value in rule["variants"])}
+    destination = next((rule for rule in rules if belongs(rule, target_key)), None)
+    renamed_targets: set[str] = set()
+    if destination is None:
+        destination = {"target": target, "variants": []}
+        rules.append(destination)
     else:
-        existing["variants"].append(variant)
+        old_target = destination["target"]
+        renamed_targets.add(_key(old_target))
+        if old_target != target:
+            destination["variants"].append(old_target)
+        destination["target"] = target
+    for rule in list(rules):
+        if rule is destination:
+            continue
+        if belongs(rule, variant_key) and (variant_key == _key(rule["target"]) or variant_key in canonical_keys):
+            destination["variants"].extend([rule["target"], *rule["variants"]])
+            renamed_targets.add(_key(rule["target"]))
+            rules.remove(rule)
+        else:
+            rule["variants"] = [value for value in rule["variants"] if _key(value) != variant_key]
+    destination["variants"].append(variant)
+    destination["variants"] = list(dict.fromkeys(value for value in destination["variants"] if value != target))
+    rules[:] = [rule for rule in rules if rule["variants"]]
+    for marker in result["aiPairSources"]:
+        if marker.get("kind") == kind and _key(str(marker.get("target", ""))) in renamed_targets:
+            marker["target"] = target
     if kind == "keywords":
         result["autoKeywordExclusions"] = [value for value in result.get("autoKeywordExclusions", [])
                                            if _key(value) != _key(variant)]
@@ -182,6 +228,7 @@ def remove_pair(spec: dict, kind: str, target: str, variant: str, *, automatic: 
     result["aiPairSources"] = [row for row in result.get("aiPairSources", [])
                                if not (row.get("kind") == kind and _key(row.get("variant", "")) == _key(variant))]
     rules = _rules(result, kind)
+    rules[:] = _flatten_rules(rules, kind)
     for rule in rules:
         if _key(str(rule.get("target", rule.get("primaryOutputText", "")))) != _key(target):
             continue
@@ -245,6 +292,6 @@ def import_pairs_txt(spec: dict, kind: str, path: str | Path, records: list[WosR
 
 def export_pairs_txt(path: str | Path, pairs: list[dict]) -> Path:
     destination = Path(path)
-    lines = [f"{row['target']}\t{row['variant']}" for row in pairs]
+    lines = [f"{row['target']}\t{row['variant']}" for row in pairs if not row.get("blocked")]
     destination.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return destination

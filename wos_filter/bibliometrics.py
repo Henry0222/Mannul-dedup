@@ -6,8 +6,8 @@ import re
 from collections import Counter, defaultdict
 
 from .models import WosRecord
-from .institution_fields import institution_terms
-from .address_fields import country_address_terms, split_address_groups
+from .institution_fields import organization_terms
+from .address_fields import country_from_address, record_address_terms
 from .year_filter import publication_year
 
 
@@ -84,24 +84,17 @@ def terms_for_record(record: WosRecord, dimension: str, *, keyword_source: str =
     elif dimension == "authors":
         raw = record.values("AU") or record.values("AF")
     elif dimension == "institutions":
-        raw = institution_terms(record)
-        if not raw:
-            raw = [re.sub(r"^\[[^]]+\]\s*", "", address).split(",", 1)[0]
-                   for address in record.values("C1")]
+        raw = organization_terms(record)
     else:
         raw = record.values("CO")
         if not raw:
             raw = []
-            for address in record.values("C1"):
-                # WoS often joins several bracketed author-address groups into one C1 value.
-                raw.extend(country_address_terms(address))
-                for segment in split_address_groups(address)[::2]:
-                    if "," in segment:
-                        continue
-                    if re.search(r"[\u4e00-\u9fff]", segment):
-                        raw.append("China")
-                    elif re.search(r"\b(?:China|USA|United States|United Kingdom|UK)\b", segment, re.I):
-                        raw.append(segment)
+            for address in record_address_terms(record):
+                country = country_from_address(address)
+                if country:
+                    raw.append(country)
+                elif "," not in address and re.search(r"[\u4e00-\u9fff]", address):
+                    raw.append("China")
             raw = [re.sub(r"\s*\d[\d\s-]*$", "", value).strip(" .") for value in raw]
     terms: dict[str, str] = {}
     for value in raw:
@@ -123,6 +116,6 @@ def _normalize_country(value: str) -> str:
         return "China"
     if key in {"usa", "u s a", "us", "united states", "united states of america"}:
         return "USA"
-    if key in {"uk", "u k", "united kingdom", "england", "scotland", "wales", "northern ireland"}:
+    if key in {"uk", "u k", "united kingdom", "england", "scotland", "wales", "northern ireland", "north ireland"}:
         return "United Kingdom"
     return value

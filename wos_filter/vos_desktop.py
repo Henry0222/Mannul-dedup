@@ -27,6 +27,6 @@ def launch_vosviewer_with_bibliography(executable: str | Path, destination: str 
     program = Path(executable).expanduser().resolve()
     if not program.is_file() or program.suffix.casefold() != ".exe":
         raise ValueError("请选择已安装的 VOSviewer.exe。")
-    bibliography = export_basic_records(destination, records, header)
+    bibliography = export_basic_records(destination, records, header, target="vosviewer")
     subprocess.Popen([str(program)], cwd=str(bibliography.parent))
     return bibliography

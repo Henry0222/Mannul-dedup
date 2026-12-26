@@ -12,11 +12,13 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Callable
 
-from .deepseek import API_URL, DeepSeekError
-from .dedupe_review import PRESET_FIELDS, find_candidates
+from .deepseek import API_URL, DEFAULT_MODEL, DeepSeekError
+from .dedupe_review import PRESET_FIELDS, find_candidates, run_presets
 from .models import WosRecord
 from .project_workspace import active_records, record_key
-from .vocabulary import KINDS, _compile, _key, _nonkeyword_terms, _parts, keyword_canonical, keyword_scope_change, merge_vocabulary
+from .vocabulary import (KINDS, _author_boundary_collision, _compile, _key,
+                         _nonkeyword_terms, _parts, keyword_canonical,
+                         keyword_scope_change, merge_vocabulary)
 from .vocabulary_review import LABELS, _rules
 from .year_filter import partition_records_by_year
 
@@ -120,7 +122,13 @@ class DeepSeekVocabularyClient:
         self.retries = retries
 
     def suggest(self, kind: str, batch: list[dict], anchors: list[dict]) -> dict:
-        body = json.dumps({"model": MODEL, "messages": _messages(kind, batch, anchors),
+        result = self.request_json(_messages(kind, batch, anchors), model=MODEL)
+        if not isinstance(result.get("merges"), list):
+            raise DeepSeekError("DeepSeek 合并建议缺少 merges 列表。")
+        return result
+
+    def request_json(self, messages: list[dict], *, model: str = DEFAULT_MODEL) -> dict:
+        body = json.dumps({"model": model, "messages": messages,
                            "response_format": {"type": "json_object"},
                            "thinking": {"type": "disabled"}, "temperature": 0,
                            "max_tokens": 8192, "stream": False}, ensure_ascii=False).encode("utf-8")
@@ -141,8 +149,8 @@ class DeepSeekVocabularyClient:
                 if not content:
                     raise DeepSeekError("DeepSeek 返回了空的合并建议。")
                 result = json.loads(content)
-                if not isinstance(result, dict) or not isinstance(result.get("merges"), list):
-                    raise DeepSeekError("DeepSeek 合并建议缺少 merges 列表。")
+                if not isinstance(result, dict):
+                    raise DeepSeekError("DeepSeek 合并回复不是 JSON 对象。")
                 return result
             except urllib.error.HTTPError as exc:
                 if exc.code not in RETRYABLE_CODES:
@@ -197,6 +205,7 @@ def suggest_category(records: list[WosRecord], kind: str, client: DeepSeekVocabu
 
 def stage_suggestions(spec: dict, records: list[WosRecord], suggestions: list[Suggestion], *,
                       auto_keyword: bool = True,
+                      keep_keyword_target: bool = False,
                       progress: Callable[[str], None] | None = None,
                       cancelled: Callable[[], bool] | None = None) -> tuple[dict, list[Suggestion], int]:
     """Import only nonconflicting suggestions into a draft, preserving operator rules."""
@@ -239,7 +248,10 @@ def stage_suggestions(spec: dict, records: list[WosRecord], suggestions: list[Su
         if item.kind == "keywords" and keyword_scope_change(target, variant):
             rejected += 1
             continue
-        if item.kind == "keywords":
+        if item.kind == "authors" and _author_boundary_collision(target, variant):
+            rejected += 1
+            continue
+        if item.kind == "keywords" and not keep_keyword_target:
             # Keep source terms as aliases, but present AI keyword labels in one style.
             target = keyword_canonical(target, [variant])
         target_key, variant_key = _key(target), _key(variant)
@@ -314,7 +326,8 @@ def stage_suggestions(spec: dict, records: list[WosRecord], suggestions: list[Su
                 if cancelled and cancelled():
                     raise DeepSeekError("已停止导入合并建议。")
                 candidate, selected, denied = stage_suggestions(
-                    good, [], group, auto_keyword=auto_keyword, cancelled=cancelled)
+                    good, [], group, auto_keyword=auto_keyword,
+                    keep_keyword_target=keep_keyword_target, cancelled=cancelled)
                 failed += denied
                 if not selected:
                     return
@@ -346,11 +359,12 @@ def needs_new_dedupe_review(project: dict, normalized: list[WosRecord], kind: st
     """Keep reviewed removals; flag new author/journal candidates after normalization."""
     run = project["runs"][-1]
     changed_field = {"authors": "authors", "journals": "source"}.get(kind)
-    if changed_field not in PRESET_FIELDS[run["preset"]]:
+    presets = [preset for preset in run_presets(run) if changed_field in PRESET_FIELDS[preset]]
+    if not presets:
         return False
     active = active_records(project, normalized)
     scoped, _, _ = partition_records_by_year(active, start, end)
     previously_reviewed = {frozenset(group["record_keys"]) for group in run["groups"]
                            if group["status"] == "ignored"}
     return any(frozenset(group["record_keys"]) not in previously_reviewed
-               for group in find_candidates(scoped, run["preset"]))
+               for preset in presets for group in find_candidates(scoped, preset))

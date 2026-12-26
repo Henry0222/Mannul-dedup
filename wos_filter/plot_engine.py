@@ -104,25 +104,37 @@ def prepare_plot_data(records: list[WosRecord], options: PlotOptions) -> list[di
         return [{"year": year, "source": source, **buckets[(year, source)]}
                 for year in range(first, last + 1) for source in group_names]
 
+    return rank_plot_rows(collect_rank_data(records, options), options)
+
+
+def collect_rank_data(records: list[WosRecord], options: PlotOptions) -> dict:
+    """Aggregate all candidates before applying the display limit."""
     buckets: dict[tuple[str, str, int | None], dict[str, int]] = defaultdict(
         lambda: {"papers": 0, "citations": 0})
     for record in records:
         source = record.source_kind if options.include_database else "全部"
         year = publication_year(record)
+        citations = citation_count(record)
         terms = terms_for_record(record, options.view, keyword_source=options.keyword_source)
         for term in terms:
             buckets[(term, source, year)]["papers"] += 1
-            buckets[(term, source, year)]["citations"] += citation_count(record)
+            buckets[(term, source, year)]["citations"] += citations
+    return buckets
+
+
+def rank_plot_rows(buckets: dict, options: PlotOptions, excluded=()) -> list[dict]:
     metric = "citations" if options.view == "cited_authors" else options.metric
+    yearly = options.chart_type in {"yearly_bar", "yearly_line"}
+    dated_names = {name for name, _, year in buckets if year is not None} if yearly else None
     totals: dict[str, int] = defaultdict(int)
     for (name, _, _), value in buckets.items():
-        totals[name] += value[metric]
+        if name not in excluded and (dated_names is None or name in dated_names):
+            totals[name] += value[metric]
     visible_n = options.pie_top_n if options.chart_type == "pie" else options.top_n
-    top = sorted(totals, key=lambda name: (-totals[name], name.casefold()))[:max(1, visible_n)]
+    top = sorted(totals, key=lambda name: (-totals[name], name.casefold(), name))[:max(1, visible_n)]
     selected = set(top)
     grouped: dict[tuple[str, str, int | None], dict[str, int]] = defaultdict(
         lambda: {"papers": 0, "citations": 0})
-    yearly = options.chart_type in {"yearly_bar", "yearly_line"}
     for (name, source, year), value in buckets.items():
         if name not in selected or (yearly and year is None):
             continue

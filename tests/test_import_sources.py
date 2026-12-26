@@ -14,6 +14,21 @@ from wos_filter.wos import deduplicate
 
 
 class SourceImportTests(unittest.TestCase):
+    def test_headerless_tagged_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "download.txt"
+            path.write_text("PT J\nAU Li, A\nTI First\nAB " + "x" * 5000 +
+                            "\nUT PubMed:12345678\nER\n\nPT J\nTI Second\nUT WOS:123\nER\n",
+                            encoding="utf-8-sig")
+            rows, summary, _ = import_one(path)
+            self.assertEqual(summary.source, "mixed")
+            self.assertEqual([(r.title, r.source_kind) for r in rows],
+                             [("First", "pubmed"), ("Second", "wos")])
+            for invalid in ("PT J\nTI Test\nER\n", "PT J\nAU Li\nTI Test\n"):
+                path.write_text(invalid, encoding="utf-8")
+                with self.assertRaises(ImportFormatError):
+                    import_one(path)
+
     def test_ris_citation_notes_and_existing_project_backfill(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

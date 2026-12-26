@@ -5,10 +5,34 @@ import traceback
 import json
 from pathlib import Path
 
-from wos_filter.gui import create_root, run_app
-
-
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--self-test-bibliography":
+        import argparse
+        parser = argparse.ArgumentParser(description="离线核验多库题录转换、引用及来源完整性")
+        parser.add_argument("output_dir")
+        parser.add_argument("input_paths", nargs="+")
+        parser.add_argument("--originals", nargs="*", default=[])
+        args = parser.parse_args(sys.argv[2:])
+        try:
+            from wos_filter.bibliography_validation import run_bibliography_self_test
+            run_bibliography_self_test(args.output_dir, args.input_paths, args.originals)
+            raise SystemExit(0)
+        except Exception:
+            print(traceback.format_exc(), file=sys.stderr)
+            raise SystemExit(8)
+    if len(sys.argv) >= 2 and sys.argv[1] == "--self-test-vos-export":
+        if len(sys.argv) != 4:
+            print("用法：--self-test-vos-export <空输出目录> <输入TXT>", file=sys.stderr)
+            raise SystemExit(7)
+        try:
+            from wos_filter.vos_bibliography_validation import run_vos_export_self_test
+
+            run_vos_export_self_test(sys.argv[2], sys.argv[3])
+            raise SystemExit(0)
+        except Exception:
+            raise SystemExit(7)
+    from wos_filter.gui import create_root, run_app
+
     if len(sys.argv) == 3 and sys.argv[1] == "--vosviewer":
         from wos_filter.vos_viewer import run_viewer
 
@@ -45,13 +69,23 @@ if __name__ == "__main__":
         except Exception:
             (target / "IMPORT_SELFTEST_FAILED.txt").write_text(traceback.format_exc(), encoding="utf-8")
             raise SystemExit(5)
+    if len(sys.argv) >= 4 and sys.argv[1] == "--self-test-startup":
+        target = Path(sys.argv[2]).resolve()
+        try:
+            from wos_filter.startup_selftest import run_existing_workspace_startup_check
+            run_existing_workspace_startup_check(target, sys.argv[3:])
+            raise SystemExit(0)
+        except Exception:
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "STARTUP_SELFTEST_FAILED.txt").write_text(traceback.format_exc(), encoding="utf-8")
+            raise SystemExit(6)
     if len(sys.argv) >= 3 and sys.argv[1] == "--self-test-gui":
         target = Path(sys.argv[2]).resolve()
         target.mkdir(parents=True, exist_ok=True)
         os.environ["MANNUL_WORKSPACE_ROOT"] = str(target / "projects")
         os.environ["MANNUL_GUI_SELFTEST_DIR"] = str(target)
         try:
-            from wos_filter.gui import PROVIDER_DEEPSEEK, PROVIDER_HYBRID, PROVIDER_JEV, WosFilterApp
+            from wos_filter.gui import WosFilterApp
 
             root = create_root()
             root.withdraw()
@@ -86,38 +120,24 @@ if __name__ == "__main__":
             if app.log_text.master.master in (app.tabs.nametowidget(app.tabs.tabs()[1]),
                                               app.tabs.nametowidget(app.tabs.tabs()[2])):
                 raise RuntimeError("运行日志未固定在标签页下方")
-            if tuple(app.dedupe_mode_combo.cget("values")) != ("严格", "宽松", "期刊", "快速"):
-                raise RuntimeError("四种去重模式未显示")
+            if hasattr(app, "dedupe_mode_combo") or hasattr(app, "find_dedupe_button"):
+                raise RuntimeError("工作区仍显示旧版去重入口")
             if not all(hasattr(app, name) for name in ("one_click_dedupe", "apply_year_scope", "export_basic")):
                 raise RuntimeError("一键去重、年份范围或基础结果导出未初始化")
             if not app.auto_keyword_var.get() or not hasattr(app, "preview_import"):
                 raise RuntimeError("导入预览或关键词自动合并没有启用")
-            if app.provider_var.get() != PROVIDER_HYBRID:
-                raise RuntimeError("默认后端不是 Jev + DeepSeek 复核")
-            if app.workers_var.get() != 16:
-                raise RuntimeError("默认并发数不是 16")
-            if "DeepSeek 复核最多 8" not in app.model_label.cget("text"):
-                raise RuntimeError("混合模式没有显示 DeepSeek 复核并发上限 8")
-            key_text = app.key_label.cget("text")
-            if "typesafe_api_key.txt" not in key_text or "api_key.txt" not in key_text:
-                raise RuntimeError("混合模式没有显示两套 API Key 路径")
-            app.provider_var.set(PROVIDER_JEV)
-            app._on_provider_changed()
-            if "typesafe_api_key.txt" not in app.key_label.cget("text") or "jev" not in app.model_label.cget("text").lower():
-                raise RuntimeError("Jev 后端或 Key 路径切换异常")
-            app.provider_var.set(PROVIDER_DEEPSEEK)
-            app._on_provider_changed()
-            if "api_key.txt" not in app.key_label.cget("text") or "deepseek" not in app.model_label.cget("text").lower():
-                raise RuntimeError("DeepSeek 后端或 Key 路径切换异常")
-            from wos_filter.dedupe_review import apply_review, auto_review_run, new_run
+            if hasattr(app, "provider_combo") or hasattr(app, "apply_dedupe_button"):
+                raise RuntimeError("仍显示旧后端选择或手动去重入口")
+            if "DEEPSEEK_API_KEY" not in app.key_label.cget("text") or "DeepSeek" not in app.model_label.cget("text"):
+                raise RuntimeError("DeepSeek 模型或 Key 路径未显示")
             from wos_filter.models import Classification, WosRecord
             from wos_filter.project_workspace import record_to_json
 
             wos = WosRecord({"TI": ["A study"], "PY": ["2024"], "AU": ["Li, A"],
                              "SO": ["Journal"], "DI": ["10.1000/same"],
-                             "DE": ["aquatic systems; water systems; other topic"],
+                             "DE": ["LPBF; Laser Powder Bed Fusion; other topic"],
                              "C1": ["Peking Univ, Beijing, Peoples R China"]},
-                            "PT J\nTI A study\nPY 2024\nAU Li, A\nSO Journal\nDI 10.1000/same\nDE aquatic systems; water systems; other topic\nER",
+                            "PT J\nTI A study\nPY 2024\nAU Li, A\nSO Journal\nDI 10.1000/same\nDE LPBF; Laser Powder Bed Fusion; other topic\nER",
                             "wos.txt", 1, source_kind="wos")
             scopus = WosRecord({"TI": ["A study"], "PY": ["2024"], "AU": ["Li, A"],
                                 "SO": ["Journal"], "DI": ["10.1000/same"],
@@ -160,17 +180,21 @@ if __name__ == "__main__":
             app.vos_panel.database_vars["scopus"].set(False)
             if app.vos_panel.settings()["databases"] != ["wos"]:
                 raise RuntimeError("VOS 数据库选择未写入项目设置")
-            run = new_run(app.records, "quick")
-            run["import_generation"] = app.project_data["import_generation"]
-            auto_review_run(run, app.records)
-            app.project_data["runs"].append(run)
-            apply_review(app.project_data, run)
-            app.project_data["needs_dedupe"] = False
+            import time
+            from wos_filter.dedupe_review import new_run
+            old_run = new_run(app.records, "journal")
+            app.project_data["runs"] = [old_run]
             app.workspace_store.save(app.project_data)
-            from wos_filter.analysis_scope import DEDUPE_SCOPE
-            app.plot_workbench.scope_var.set(DEDUPE_SCOPE)
-            app.vos_panel.scope_var.set(DEDUPE_SCOPE)
-            app._refresh_import_state()
+            app.one_click_dedupe_button.invoke()
+            dedupe_deadline = time.monotonic() + 10
+            while app.running and time.monotonic() < dedupe_deadline:
+                root.update()
+                time.sleep(0.02)
+            runs = app.workspace_store.load(app.project_data["id"])["runs"]
+            if (app.running or len(runs) != 2 or runs[-1]["preset"] != "auto" or not runs[-1]["applied"]
+                    or runs[0].get("superseded_by") != runs[-1]["id"]
+                    or [row["preset"] for row in runs[-1]["stages"]] != ["strict", "journal", "loose", "quick"]):
+                raise RuntimeError("一键去重未按顺序自动接替旧版待处理核查")
             if {key: var.get() for key, var in app.metric_values.items()} != {
                     "imported": "2", "removed": "1", "retained": "1"}:
                 raise RuntimeError("项目题录数字卡片与已应用的去重结果不一致")
@@ -178,7 +202,7 @@ if __name__ == "__main__":
             if not any(row[0] == "Scopus" and row[-1] == "去重 1 · 保留 0" for row in source_rows):
                 raise RuntimeError("Scopus 来源去重统计不正确")
             if (len(app.records) != 1 or not app._dedupe_ready_for_scope(None, None) or
-                    str(app.find_dedupe_button.cget("state")) == "disabled"):
+                    str(app.one_click_dedupe_button.cget("state")) == "disabled"):
                 raise RuntimeError("基础去重结果或按钮状态不正确")
             app.plot_workbench.refresh()
             if sum(row["papers"] for row in app.plot_workbench.rows) != 1:
@@ -219,7 +243,7 @@ if __name__ == "__main__":
                 raise RuntimeError("基础导出未遵循去重结果")
             app._save_project_view()
             app._load_project(app.project_data["id"])
-            if len(app.records) != 1 or len(app.project_data["runs"]) != 1:
+            if len(app.records) != 1 or app.project_data["runs"] != runs:
                 raise RuntimeError("重新加载后没有恢复去重记录")
             if app.plot_workbench.legend_names.get(edited_legend) != "Publication count":
                 raise RuntimeError("图例名称没有随项目保存")
@@ -300,19 +324,20 @@ if __name__ == "__main__":
                 def __init__(self, _key):
                     pass
 
-                def suggest(self, kind, batch, _anchors):
-                    seen_vocabulary_kinds.append(kind)
-                    terms = {row["term"] for row in batch}
-                    if kind == "keywords" and {"aquatic systems", "water systems"} <= terms:
-                        return {"merges": [{"keep": "aquatic systems", "merge": "water systems",
-                                            "reason": "GUI 自检"}]}
-                    return {"merges": []}
+                def request_json(self, messages):
+                    [item] = json.loads(messages[-1]["content"])
+                    terms = item["terms"]
+                    seen_vocabulary_kinds.append(set(terms))
+                    return {"items": [{"id": item["id"], "groups": [
+                        {"canonical": terms.index("Laser Powder Bed Fusion"),
+                         "members": list(range(len(terms)))}
+                    ], "uncertain": []}]}
             try:
                 preview_module.load_api_key = lambda _app_dir: "self-test-key"
                 preview_module.DeepSeekVocabularyClient = FakeVocabularyClient
                 preview.tabs.select(5)  # 0 overview, then the five vocabulary categories.
                 root.update()
-                preview._start_ai()
+                preview.ai_button.invoke()
                 import time
                 deadline = time.monotonic() + 10
                 while preview._ai_busy and time.monotonic() < deadline:
@@ -320,8 +345,8 @@ if __name__ == "__main__":
                     time.sleep(0.02)
                 if preview._ai_busy or not preview.draft.get("aiPairSources"):
                     raise RuntimeError("DeepSeek 合并建议未进入可编辑草稿")
-                if seen_vocabulary_kinds != ["keywords"]:
-                    raise RuntimeError(f"DeepSeek 调用了非当前类别：{seen_vocabulary_kinds}")
+                if seen_vocabulary_kinds != [{"LPBF", "Laser Powder Bed Fusion"}]:
+                    raise RuntimeError(f"DeepSeek 发出的候选关键词错误：{seen_vocabulary_kinds}")
                 if (not app.project_data.get("vocabulary_spec", {}).get("aiPairSources")
                         or app.project_data["needs_dedupe"] or len(app.project_data["excluded_keys"]) != 1):
                     raise RuntimeError("DeepSeek 建议未自动保存，或不必要地清除了已完成去重")
@@ -330,12 +355,12 @@ if __name__ == "__main__":
                 persisted = app.workspace_store.load(app.project_data["id"])
                 if not persisted.get("vocabulary_spec", {}).get("aiPairSources"):
                     raise RuntimeError("DeepSeek 建议未持久保存到项目")
-                if "water systems" in app.records[0].values("DE"):
+                if "LPBF" in app.records[0].text("DE"):
                     raise RuntimeError("DeepSeek 合并未更新项目保留题录")
                 app.vos_panel.min_var.set("1")
                 app.vos_panel.refresh(quiet=True)
                 vos_labels = {row["label"] for row in app.vos_panel.data["network"]["items"]}
-                if "water systems" in vos_labels or "Aquatic systems" not in vos_labels:
+                if "LPBF" in vos_labels or "Laser Powder Bed Fusion" not in vos_labels:
                     raise RuntimeError("VOS 节点仍使用 DeepSeek 合并前的关键词")
                 preview.keyword_refresh_button.invoke()
                 deadline = time.monotonic() + 10
@@ -459,6 +484,7 @@ if __name__ == "__main__":
             app.create_project()
             if app.project_data["name"] != "自检新项目" or len(app.project_ids) != 2:
                 raise RuntimeError("新项目创建或项目列表刷新失败")
+            empty_project_id = app.project_data["id"]
             if not any(rule.get("target") == "China" and "Peoples R China" in rule.get("variants", [])
                        for rule in app.vocabulary_spec.get("countries", [])):
                 raise RuntimeError("新项目没有自动继承已保存的国家合并规则")
@@ -467,6 +493,15 @@ if __name__ == "__main__":
             app._on_project_selected()
             if app.project_data["name"] != "默认项目":
                 raise RuntimeError("项目切换失败")
+            app.project_list.selection_clear(0, "end")
+            app.project_list.selection_set(app.project_ids.index(empty_project_id))
+            app._on_project_selected()
+            root.update()
+            if app.project_data["id"] != empty_project_id:
+                raise RuntimeError("未能重新加载含空数据库选择的项目")
+            app.project_list.selection_clear(0, "end")
+            app.project_list.selection_set(0)
+            app._on_project_selected()
             app.vos_panel.kind_var.set("国家合作")
             app.vos_panel.min_var.set("3")
             import time
@@ -508,6 +543,16 @@ if __name__ == "__main__":
                     shutil.copytree(tk_source, target / "_tk_data", dirs_exist_ok=True)
             (target / "GUI_SELFTEST_FAILED.txt").write_text("\n".join(details), encoding="utf-8")
             raise SystemExit(4)
+    if len(sys.argv) == 4 and sys.argv[1] == "--self-test-integrity":
+        try:
+            from wos_filter.integrity_validation import run_integrity_validation
+            run_integrity_validation(sys.argv[3], sys.argv[2])
+            raise SystemExit(0)
+        except Exception:
+            target = Path(sys.argv[2]).resolve()
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "INTEGRITY_FAILED.txt").write_text(traceback.format_exc(), encoding="utf-8")
+            raise SystemExit(5)
     if len(sys.argv) >= 3 and sys.argv[1] == "--self-test-export":
         target = Path(sys.argv[2]).resolve()
         try:

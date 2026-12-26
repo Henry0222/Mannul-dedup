@@ -6,7 +6,8 @@ from unittest.mock import Mock
 from matplotlib.figure import Figure
 
 from wos_filter.models import WosRecord
-from wos_filter.plot_engine import PlotOptions, RANK_TYPES, TREND_TYPES, prepare_plot_data, render_figure
+from wos_filter.plot_engine import (PlotOptions, RANK_TYPES, TREND_TYPES, collect_rank_data,
+                                    prepare_plot_data, rank_plot_rows, render_figure)
 from wos_filter.vocabulary import merge_vocabulary
 from wos_filter.plot_workbench import PlotWorkbench
 
@@ -54,6 +55,23 @@ class PlotEngineTests(unittest.TestCase):
         normalized, _ = merge_vocabulary(records)
         rows = prepare_plot_data(normalized, PlotOptions(view="keywords"))
         self.assertEqual([(row["name"], row["papers"]) for row in rows], [("Water waste", 2)])
+
+    def test_ranking_replaces_the_entire_group_with_the_next_ranked_item(self) -> None:
+        records = [
+            WosRecord({"TI": [term], "DE": [term], "PY": [year]}, "", source, index, source_kind=source)
+            for index, (term, source, year) in enumerate([
+                ("Alpha", "wos", "2023"), ("Alpha", "scopus", "2024"),
+                ("Beta", "wos", "2023"), ("Gamma", "scopus", "2024")
+            ])
+        ]
+        options = PlotOptions(view="keywords", chart_type="yearly_line", include_database=True,
+                              top_n=2, year_start=2023, year_end=2024)
+        data = collect_rank_data(records, options)
+        self.assertEqual({row["name"] for row in rank_plot_rows(data, options)}, {"Alpha", "Beta"})
+        selected = rank_plot_rows(data, options, {"Alpha"})
+        self.assertEqual({(row["name"], row["source"]) for row in selected},
+                         {("Beta", "wos"), ("Gamma", "scopus")})
+        self.assertEqual([row["papers"] for row in selected if row["name"] == "Gamma"], [0, 1])
 
     def test_bilingual_titles_are_grouped_across_files_and_styles_render(self) -> None:
         records = [

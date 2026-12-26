@@ -37,6 +37,11 @@ def publication_year(record: WosRecord) -> int | None:
     return year
 
 
+def publication_year_bounds(records) -> tuple[int, int] | None:
+    years = [year for record in records if (year := publication_year(record)) is not None]
+    return (min(years), max(years)) if years else None
+
+
 def partition_records_by_year(
     records: list[WosRecord],
     start: int | None,

@@ -34,6 +34,11 @@ class VocabularyImpactTests(unittest.TestCase):
         self.assertEqual(vocabulary_impact([old], [new], [{"preset": "quick"}], set()),
                          (False, False))
 
+    def test_journal_change_invalidates_a_completed_automatic_run(self):
+        old, new = record(journal="Journal A"), record(journal="Journal B")
+        self.assertEqual(vocabulary_impact([old], [new], [{"preset": "auto"}], set()),
+                         (True, False))
+
 
 if __name__ == "__main__":
     unittest.main()

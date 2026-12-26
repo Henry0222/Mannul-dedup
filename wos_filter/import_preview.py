@@ -15,6 +15,7 @@ from .vocabulary import merge_vocabulary
 from .ai_vocabulary import (DeepSeekVocabularyClient, retained_original_records,
                             stage_suggestions, suggest_category)
 from .deepseek import ApiKeyError as DeepSeekApiKeyError, DeepSeekError, load_api_key
+from .keyword_auto_merge import automatic_merge
 from .vocabulary_review import (LABELS, TAG_KINDS, export_pairs_txt, import_pairs_txt,
                                 list_merge_pairs, refresh_keyword_canonicals,
                                 remove_pair, upsert_pair)
@@ -34,6 +35,15 @@ class ImportPreviewWindow(tk.Toplevel):
         self.draft_report: dict = {}
         self.pairs: dict[str, list[dict]] = {}
         self.selected_pair: dict | None = None
+        self._paired_source = None
+        self._base_spec = deepcopy(self.draft)
+        self._preview_queue: queue.Queue = queue.Queue()
+        self._preview_revision = 0
+        self._preview_loading = True
+        self._preview_timer = None
+        self._filter_timer = None
+        self._insert_timer = None
+        self._ai_timer = None
         self._ai_queue: queue.Queue = queue.Queue()
         self._ai_cancel = threading.Event()
         self._ai_busy = False
@@ -44,7 +54,8 @@ class ImportPreviewWindow(tk.Toplevel):
         self.transient(app.root)
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._build()
-        self._recalculate()
+        self.summary_var.set(f"{len(self.app.raw_records):,} 篇题录 · 正在载入合并明细…")
+        self._preview_timer = self.after(10, self._recalculate)
 
     def _build(self) -> None:
         style = ttk.Style(self)
@@ -72,7 +83,7 @@ class ImportPreviewWindow(tk.Toplevel):
         search_row.pack(fill="x", pady=(9, 0))
         ttk.Label(search_row, text="检索合并项").pack(side="left", padx=(0, 8))
         ttk.Entry(search_row, textvariable=self.search_var).pack(side="left", fill="x", expand=True)
-        self.search_var.trace_add("write", lambda *_: self._filter())
+        self.search_var.trace_add("write", self._schedule_filter)
         actions = ttk.Frame(self, padding=(10, 0, 10, 7))
         actions.pack(fill="x")
         ttk.Button(actions, text="保存这条合并", command=self._save_pair).pack(side="left")
@@ -89,10 +100,10 @@ class ImportPreviewWindow(tk.Toplevel):
         file_actions.pack(fill="x")
         ttk.Button(file_actions, text="导入当前类别 TXT…",
                    command=self._import_current).pack(side="left")
-        ttk.Button(file_actions, text="导出当前类别 TXT…",
-                   command=self._export_current).pack(side="left", padx=6)
-        ttk.Button(file_actions, text="导出五类 TXT…",
-                   command=self._export_all).pack(side="left")
+        self.export_current_button = ttk.Button(file_actions, text="导出当前类别 TXT…", command=self._export_current)
+        self.export_current_button.pack(side="left", padx=6)
+        self.export_all_button = ttk.Button(file_actions, text="导出五类 TXT…", command=self._export_all)
+        self.export_all_button.pack(side="left")
         export_scope = ttk.Frame(files)
         export_scope.pack(fill="x", pady=(7, 0))
         ttk.Label(export_scope, text="导出范围：").pack(side="left", padx=(0, 5))
@@ -108,7 +119,8 @@ class ImportPreviewWindow(tk.Toplevel):
         self.ai_stop_button = ttk.Button(ai_bar, text="停止", command=self._stop_ai, state="disabled")
         self.ai_stop_button.pack(side="left", padx=6)
         self.ai_status_var = tk.StringVar(value="仅分析当前类别；有效建议通过校验后自动保存。")
-        ttk.Label(ai_bar, textvariable=self.ai_status_var, style="Hint.TLabel").pack(side="left", padx=8)
+        ttk.Label(self, textvariable=self.ai_status_var, style="Hint.TLabel", wraplength=780,
+                  padding=(10, 0, 10, 6)).pack(fill="x")
         self.summary_var = tk.StringVar()
         ttk.Label(self, textvariable=self.summary_var, foreground=ui.MUTED,
                   padding=(10, 0)).pack(fill="x")
@@ -147,10 +159,16 @@ class ImportPreviewWindow(tk.Toplevel):
 
     def _update_ai_button(self) -> None:
         kind = self._category()
-        self.ai_button.configure(text=f"DeepSeek 分析{LABELS[kind]}合并" if kind else "DeepSeek 分析当前类别",
+        label = "DeepSeek 分析当前类别"
+        if kind:
+            label = "DeepSeek 自动合并关键词" if kind == "keywords" else f"DeepSeek 分析{LABELS[kind]}合并"
+        self.ai_button.configure(text=label,
                                  state="normal" if kind and not self._ai_busy else "disabled")
         self.keyword_refresh_button.configure(
             state="normal" if kind == "keywords" and not self._ai_busy else "disabled")
+        ready = bool(self.pairs) and not self._preview_loading
+        self.export_current_button.configure(state="normal" if ready and kind else "disabled")
+        self.export_all_button.configure(state="normal" if ready else "disabled")
 
     def _text_tab(self, title: str) -> tk.Text:
         frame = ttk.Frame(self.tabs)
@@ -173,17 +191,81 @@ class ImportPreviewWindow(tk.Toplevel):
         index = self.tabs.index(self.tabs.select())
         return KINDS[index - 1] if 1 <= index <= len(KINDS) else None
 
-    def _recalculate(self) -> None:
-        try:
-            _, self.draft_report = merge_vocabulary(self.app.raw_records, {
-                **self.draft, "autoKeywordVariants": self.app.auto_keyword_var.get()})
-        except (ValueError, TypeError) as exc:
-            messagebox.showerror("合并规则无效", str(exc), parent=self)
+    def refresh_source(self) -> None:
+        source = (self.app.project_data.get("import_generation"), id(self.app.vocabulary_report))
+        if source == self._paired_source or self._ai_busy:
             return
-        snapshot = self.app.project_data.get("historical_merge_pairs", {})
-        self.pairs = {kind: annotate_pairs(
-            list_merge_pairs(self.app.raw_records, self.draft, self.draft_report, kind), kind, snapshot)
-            for kind in KINDS}
+        if self.draft == self._base_spec:
+            self.draft = deepcopy(self.app.vocabulary_spec)
+        self.selected_pair = None
+        self._recalculate()
+
+    def _cancel_timer(self, attribute) -> None:
+        timer = getattr(self, attribute)
+        if timer is not None:
+            self.after_cancel(timer)
+            setattr(self, attribute, None)
+
+    def _recalculate(self) -> None:
+        self._cancel_timer("_preview_timer")
+        if self.app.project_data["id"] != self.project_id:
+            return
+        self._preview_revision += 1
+        revision = self._preview_revision
+        self._preview_loading = True
+        self._paired_source = (self.app.project_data.get("import_generation"), id(self.app.vocabulary_report))
+        records = list(self.app.raw_records)
+        draft = deepcopy(self.draft)
+        self._base_spec = deepcopy(self.app.vocabulary_spec)
+        auto_keyword = self.app.auto_keyword_var.get()
+        cached_report = self.app.vocabulary_report if draft == self._base_spec else None
+        catalog_report, catalog_pairs = self.app.merge_catalog_preview
+        historical = self.app.project_data.get("historical_merge_pairs", {})
+        self.summary_var.set(f"{len(records):,} 篇题录 · 正在载入合并明细…")
+        self._update_ai_button()
+        self._filter()
+
+        def worker() -> None:
+            try:
+                report = cached_report
+                if report is None:
+                    _, report = merge_vocabulary(records, {**draft, "autoKeywordVariants": auto_keyword})
+                shared = catalog_pairs if report is catalog_report else {}
+                pairs = {}
+                for kind in KINDS:
+                    rows = shared.get(kind)
+                    if rows is None:
+                        rows = list_merge_pairs(records, draft, report, kind)
+                    pairs[kind] = annotate_pairs(rows, kind, historical)
+                self._preview_queue.put((revision, (report, pairs), None))
+            except Exception as exc:
+                self._preview_queue.put((revision, None, str(exc)))
+
+        threading.Thread(target=worker, name="import-preview", daemon=True).start()
+        self._preview_timer = self.after(24, self._poll_preview)
+
+    def _poll_preview(self) -> None:
+        self._preview_timer = None
+        while True:
+            try:
+                revision, result, error = self._preview_queue.get_nowait()
+            except queue.Empty:
+                self._preview_timer = self.after(24, self._poll_preview)
+                return
+            if revision == self._preview_revision:
+                break
+        self._preview_loading = False
+        if error or result is None:
+            self.pairs = {}
+            self.draft_report = {}
+            self.summary_var.set(f"合并明细加载失败 · {error}")
+            self._update_ai_button()
+            self._filter()
+            return
+        self.draft_report, self.pairs = result
+        self._update_ai_button()
+        if self.draft_report is self.app.vocabulary_report:
+            self.app.merge_catalog_preview = (self.draft_report, self.pairs)
         for index, kind in enumerate(KINDS, 1):
             self.tabs.tab(index, text=f"{LABELS[kind]} {len(self.pairs[kind])}")
         count = sum(len(items) for items in self.pairs.values())
@@ -191,28 +273,50 @@ class ImportPreviewWindow(tk.Toplevel):
                       for row in self.pairs.get("keywords", []))
         warning = f" · {flagged} 条 AI 合并待核查" if flagged else ""
         self.summary_var.set(f"{len(self.app.raw_records)} 篇题录 · {count} 条合并 · "
-                             f"{self.draft_report['affected_record_count']} 篇字段变更" + warning)
+                             f"{self.draft_report.get('affected_record_count', 0)} 篇字段变更" + warning)
         self._filter()
 
+    def _schedule_filter(self, *_):
+        self._cancel_timer("_filter_timer")
+        self._cancel_timer("_insert_timer")
+        self._filter_timer = self.after(120, self._filter)
+
     def _filter(self) -> None:
+        self._cancel_timer("_filter_timer")
+        self._cancel_timer("_insert_timer")
         needle = self.search_var.get().strip().casefold()
         kind = self._category()
         if kind is not None:
             tree = self.trees[kind]
             tree.delete(*tree.get_children())
-            for index, row in enumerate(self.pairs.get(kind, [])):
-                if needle and needle not in " ".join(str(value) for value in row.values()).casefold():
-                    continue
-                tree.insert("", "end", iid=str(index), values=(row["target"], row["variant"],
-                            row["catalog_scope"], "是" if row["current_file"] else "否",
-                            row["origin"], row["occurrences"], row["reason"]),
-                            tags=("needs_review",) if row["reason"].startswith("待核查：") else ())
-            self.empty_labels[kind].configure(text=("未发现可安全自动合并的不同写法；可在上方手动添加合并。"
-                                                    if not self.pairs.get(kind) else ""))
+            rows = [] if self._preview_loading else self.pairs.get(kind, [])
+            message = "正在载入…" if self._preview_loading else ""
+            if not message and not rows:
+                message = "没有可显示的合并规则。"
+            self.empty_labels[kind].configure(text=message)
+            if rows:
+                iterator = enumerate(rows)
+
+                def append_rows():
+                    self._insert_timer = None
+                    for _ in range(160):
+                        item = next(iterator, None)
+                        if item is None:
+                            return
+                        index, row = item
+                        if needle and needle not in " ".join(str(value) for value in row.values()).casefold():
+                            continue
+                        tree.insert("", "end", iid=str(index), values=(row["target"], row["variant"],
+                                    row["catalog_scope"], "是" if row["current_file"] else "否",
+                                    row["origin"], row["occurrences"], row["reason"]),
+                                    tags=("needs_review",) if row["reason"].startswith("待核查：") else ())
+                    self._insert_timer = self.after(1, append_rows)
+
+                append_rows()
         elif self.tabs.index(self.tabs.select()) == 0:
             self._write_text(self.overview, self._overview_lines(needle))
         else:
-            self._write_text(self.changes, self._change_lines(needle))
+            self._write_text(self.changes, ["正在载入…"] if self._preview_loading else self._change_lines(needle))
 
     def _overview_lines(self, needle: str) -> list[str]:
         app = self.app
@@ -222,6 +326,8 @@ class ImportPreviewWindow(tk.Toplevel):
         lines.extend(f"• {Path(item['path']).name}: {item['source']} / {item['format']}，"
                      f"成功 {item['success']}，失败 {item['failed']}"
                      for item in app.project_data["file_results"])
+        if self._preview_loading:
+            return lines
         lines.extend(["", "合并类别："])
         lines.extend(f"• {LABELS[kind]}：{len(self.pairs.get(kind, []))} 条合并对" for kind in KINDS)
         if app.project_data.get("warnings"):
@@ -370,7 +476,7 @@ class ImportPreviewWindow(tk.Toplevel):
             messagebox.showerror("DeepSeek 合并", str(exc), parent=self)
             return
         self._ai_snapshot = (self.project_id, self.app.project_data.get("import_generation"),
-                             self.app.year_start_var.get(), self.app.year_end_var.get())
+                             self.app._applied_year_entries())
         self._ai_draft_snapshot = deepcopy(self.draft)
         validation_records = list(self.app.raw_records)
         auto_keyword = self.app.auto_keyword_var.get()
@@ -387,22 +493,30 @@ class ImportPreviewWindow(tk.Toplevel):
         def worker() -> None:
             try:
                 client = DeepSeekVocabularyClient(key)
+                progress = lambda message: self._ai_queue.put(("progress", message))
+                if kind == "keywords":
+                    draft, count, stats = automatic_merge(
+                        originals, self._ai_draft_snapshot, client, auto_keyword=auto_keyword,
+                        progress=progress, cancelled=self._ai_cancel.is_set)
+                    self._ai_queue.put(("done", (draft, count, stats["failed"], stats)))
+                    return
                 suggestions, stats = suggest_category(
-                    originals, kind, client, progress=lambda message: self._ai_queue.put(("progress", message)),
+                    originals, kind, client, progress=progress,
                     cancelled=self._ai_cancel.is_set)
                 draft, accepted, rejected = stage_suggestions(
                     self._ai_draft_snapshot, validation_records, suggestions,
                     auto_keyword=auto_keyword,
-                    progress=lambda message: self._ai_queue.put(("progress", message)),
+                    progress=progress,
                     cancelled=self._ai_cancel.is_set)
                 self._ai_queue.put(("done", (draft, len(accepted), rejected, stats)))
             except Exception as exc:
                 self._ai_queue.put(("error", str(exc)))
 
         threading.Thread(target=worker, name="deepseek-vocabulary", daemon=True).start()
-        self.after(150, self._poll_ai)
+        self._ai_timer = self.after(150, self._poll_ai)
 
     def _poll_ai(self) -> None:
+        self._ai_timer = None
         try:
             while True:
                 kind, payload = self._ai_queue.get_nowait()
@@ -419,7 +533,7 @@ class ImportPreviewWindow(tk.Toplevel):
                         self.ai_status_var.set("已停止；本次建议未导入。")
                         continue
                     current = (self.app.project_data["id"], self.app.project_data.get("import_generation"),
-                               self.app.year_start_var.get(), self.app.year_end_var.get())
+                               self.app._applied_year_entries())
                     if current != self._ai_snapshot:
                         self._finish_ai()
                         self.ai_status_var.set("项目或年份范围已变化；本次建议未导入。")
@@ -429,17 +543,28 @@ class ImportPreviewWindow(tk.Toplevel):
                         self.ai_status_var.set("合并草稿已修改；本次建议未覆盖你的更改。")
                         continue
                     draft, accepted_count, rejected, stats = payload
+                    keyword_run = stats["kind"] == "keywords"
+                    has_changes = accepted_count or (keyword_run and stats["separate"])
                     saved = False
                     needs_review = False
-                    if accepted_count:
+                    if has_changes:
                         saved, needs_review = self.app.apply_ai_vocabulary_spec(
                             draft, stats["kind"], parent=self, refresh=False)
-                    summary = (f"{LABELS[stats['kind']]}：已分析 {stats['records']} 条题录、{stats['terms']} 个不同术语，"
-                               f"共 {stats['batches']} 批；通过 {accepted_count} 条建议，跳过 {rejected} 条。")
+                    if keyword_run:
+                        summary = (f"在 {stats['records']:,} 篇题录中找到 {stats['terms']:,} 个作者关键词。"
+                                   f"合并 {accepted_count:,} 个异名，保留 {stats['separate']:,} 对不同词，"
+                                   f"{stats['pending']:,} 个词保留原样。")
+                        if rejected:
+                            summary += f"有 {rejected} 组未通过校验。"
+                        if stats.get("error"):
+                            summary += f"请求中断（{stats['error']}）。"
+                    else:
+                        summary = (f"{LABELS[stats['kind']]}：已分析 {stats['records']} 条题录、{stats['terms']} 个不同术语，"
+                                   f"共 {stats['batches']} 批；通过 {accepted_count} 条建议，跳过 {rejected} 条。")
                     if saved:
-                        summary += ("已自动保存；新重复候选需先复核去重，随后重建 VOS 图谱。" if needs_review
+                        summary += ("已自动保存。匹配字段有变化，请重新运行一键去重。" if needs_review
                                     else "已自动保存，VOS 节点预览已更新；已打开的旧图谱需重新生成。")
-                    elif accepted_count:
+                    elif has_changes:
                         summary += "自动保存失败；建议仍在当前草稿，可核查后手动应用。"
                     else:
                         summary += "没有新增可保存的合并。"
@@ -453,7 +578,7 @@ class ImportPreviewWindow(tk.Toplevel):
                     self._finish_ai()
                     self.draft = draft
                     self.selected_pair = None
-                    if accepted_count:
+                    if has_changes:
                         self._recalculate()
                     self.ai_status_var.set(summary)
                     self.app._log(f"DeepSeek 词汇合并：{summary}")
@@ -464,7 +589,7 @@ class ImportPreviewWindow(tk.Toplevel):
             message = ("已请求停止，等待当前请求结束" if self._ai_cancel.is_set()
                        else self._ai_progress_message)
             self.ai_status_var.set(f"{message} · 已用时 {elapsed} 秒")
-            self.after(150, self._poll_ai)
+            self._ai_timer = self.after(150, self._poll_ai)
 
     def _complete_ai_refresh(self, step: int, summary: str, generation: int, *,
                              source: str = "DeepSeek 词汇合并") -> None:
@@ -508,8 +633,13 @@ class ImportPreviewWindow(tk.Toplevel):
         self.ai_status_var.set("已请求停止；等待当前 DeepSeek 请求结束。")
 
     def _close(self) -> None:
-        self._ai_cancel.set()
         self.destroy()
+
+    def destroy(self) -> None:
+        self._ai_cancel.set()
+        for attribute in ("_preview_timer", "_filter_timer", "_insert_timer", "_ai_timer"):
+            self._cancel_timer(attribute)
+        super().destroy()
 
     def _import_current(self) -> None:
         kind = self._category()
@@ -533,6 +663,8 @@ class ImportPreviewWindow(tk.Toplevel):
         messagebox.showinfo("导入完成", f"已载入 {count} 条{LABELS[kind]}合并规则。请核查后点击“应用合并到项目”。", parent=self)
 
     def _export_current(self) -> None:
+        if self._preview_loading or not self.pairs:
+            return
         kind = self._category()
         if kind is None:
             messagebox.showinfo("选择类别", "请先切换到要导出的合并类别。", parent=self)
@@ -549,6 +681,8 @@ class ImportPreviewWindow(tk.Toplevel):
             messagebox.showinfo("导出完成", destination, parent=self)
 
     def _export_all(self) -> None:
+        if self._preview_loading or not self.pairs:
+            return
         folder = filedialog.askdirectory(parent=self, title="选择五类合并文件的导出位置")
         if not folder:
             return

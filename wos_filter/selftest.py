@@ -72,7 +72,7 @@ def run_packaged_self_test(output_root: str | Path) -> Path:
         results=results,
         duplicates=[],
         query="TS=(artificial intelligence AND education)",
-        model="jev-latest",
+        model="deepseek-flash",
         started_at=datetime.now(),
         audit_log_path=audit_path,
         node_executable=node,

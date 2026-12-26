@@ -8,9 +8,13 @@ from pathlib import Path
 
 from wos_filter.basic_export import default_export_name, default_output_dir, preferred_export_dir, export_basic_records
 from wos_filter.bibliometrics import annual_trend, rank_dimension
-from wos_filter.dedupe_review import PRESET_FIELDS, apply_review, auto_review_run, find_candidates, new_run
+from wos_filter.dedupe_review import (
+    PRESET_FIELDS, apply_review, auto_review_run, find_candidates, new_automatic_run, new_run,
+)
 from wos_filter.models import WosRecord
-from wos_filter.project_workspace import WorkspaceStore, active_records, record_from_json, record_key, record_to_json
+from wos_filter.project_workspace import (
+    WorkspaceStore, active_records, duplicate_entries, record_from_json, record_key, record_to_json,
+)
 from wos_filter.year_filter import partition_records_by_year
 
 
@@ -95,6 +99,79 @@ class WorkspaceDedupeTests(unittest.TestCase):
         self.assertEqual(apply_review(project, run), 1)
         self.assertEqual({record_key(item) for item in active_records(project, records)},
                          {record_key(records[1]), record_key(records[2]), record_key(records[3])})
+
+    def test_one_click_runs_all_four_rules_once_and_tracks_the_final_kept_record(self) -> None:
+        records = [
+            record("scopus.csv", 1, title="Identifier variant", doi="10.1000/one", source="scopus"),
+            record("scopus.csv", 2, title="Identifier match", doi="10.1000/one",
+                   author="X, A", abstract="A substantially longer abstract", source="scopus"),
+            record("wos.txt", 1, title="Identifier match", author="Y, B"),
+            record("wos.txt", 2, title="Abstract match"),
+            record("scopus.csv", 3, title="Abstract match", journal="Other Journal", source="scopus"),
+            record("wos.txt", 3, title="Journal match"),
+            record("scopus.csv", 4, title="Journal match", abstract="Other abstract", source="scopus"),
+        ]
+        project = {"runs": [], "excluded_keys": []}
+        run = new_automatic_run(records, history=project["runs"], source_records=records)
+        self.assertEqual([group["preset"] for group in run["groups"]], ["strict", "journal", "loose", "quick"])
+        self.assertEqual([(stage["removed"], stage["retained"]) for stage in run["stages"]],
+                         [(1, 6), (1, 5), (1, 4), (1, 3)])
+        self.assertEqual(apply_review(project, run), 4)
+        project["runs"].append(run)
+        self.assertEqual(active_records(project, records)[0].record_id, records[2].record_id)
+        self.assertEqual({entry.kept_record_id for entry in duplicate_entries(project, records)
+                          if entry.duplicate_source == "scopus.csv" and entry.reason in {"quick", "loose"}},
+                         {records[2].record_id})
+
+    def test_weaker_rules_and_reruns_keep_conflicting_inherited_dois(self) -> None:
+        retained = record("wos.txt", 1, title="Shared title")
+        donor = record("copy.txt", 1, title="Alternate title", doi="10.1000/one", source="scopus")
+        conflicting = record("wos.txt", 2, title="Shared title", author="Different, A", doi="10.1000/two")
+        for item in (retained, donor):
+            item.fields["UT"] = ["WOS:SAME"]
+        records = [retained, donor, conflicting]
+        project = {"runs": [], "excluded_keys": []}
+        run = new_automatic_run(records, history=project["runs"], source_records=records)
+        self.assertEqual(run["auto_ignored_conflicts"], 1)
+        self.assertEqual(apply_review(project, run), 1)
+        project["runs"].append(run)
+        remaining = active_records(project, records)
+        self.assertEqual([record_key(row) for row in remaining], [record_key(retained), record_key(conflicting)])
+        rerun = new_automatic_run(remaining, history=project["runs"], source_records=records)
+        self.assertEqual(rerun["auto_ignored_conflicts"], 1)
+        self.assertEqual(apply_review(project, rerun), 0)
+
+    def test_one_click_respects_old_manual_keep_decisions(self) -> None:
+        records = [record("wos.txt", 1), record("wos.txt", 2)]
+        project = {"runs": [], "excluded_keys": []}
+        legacy = new_run(records, "strict")
+        legacy["groups"][0]["status"] = "ignored"
+        apply_review(project, legacy)
+        project["runs"].append(legacy)
+        run = new_automatic_run(records, history=project["runs"], source_records=records)
+        self.assertEqual(run["groups"][0]["status"], "ignored")
+        self.assertEqual(apply_review(project, run), 0)
+
+    def test_identifier_conflict_prevents_early_exclusion_with_missing_doi(self) -> None:
+        donor = record("scopus.csv", 1, title="Shared title", source="scopus")
+        donor.fields["UT"] = ["WOS:LINK"]
+        other_doi = record("wos.txt", 2, title="Different title", doi="10.1000/two")
+        other_doi.fields["UT"] = ["WOS:LINK"]
+        records = [record("wos.txt", 1, title="Shared title", doi="10.1000/one"), donor, other_doi]
+        run = new_automatic_run(records, history=[], source_records=records)
+        self.assertTrue(run["groups"][0]["doi_conflict"])
+        self.assertTrue(all(group["status"] == "ignored" for group in run["groups"]))
+        self.assertEqual(apply_review({}, run), 0)
+
+    def test_one_click_recomputes_old_pending_groups_but_keeps_explicit_no_merge(self) -> None:
+        records = [record("wos.txt", 1), record("wos.txt", 2),
+                   record("wos.txt", 3, title="Other"), record("wos.txt", 4, title="Other")]
+        old = new_run(records, "loose")
+        next(group for group in old["groups"] if record_key(records[0]) in group["record_keys"])["status"] = "ignored"
+        run = new_automatic_run(records, history=[old], source_records=records)
+        self.assertEqual(apply_review({}, run), 1)
+        self.assertTrue(any(group["status"] == "ignored" for group in run["groups"]))
+        self.assertTrue(any(group["status"] == "pending" for group in old["groups"]))
 
     def test_year_scope_and_basic_export_name_content(self) -> None:
         records = [record("one.txt", 1, year="2024"), record("two.txt", 1, year="2020")]

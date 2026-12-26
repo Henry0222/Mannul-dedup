@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .dedupe_review import dedupe_match_key
+from .dedupe_review import dedupe_match_key, run_presets
 from .models import WosRecord
 from .project_workspace import record_key
 from .vocabulary import _compact, _key, _parts
@@ -24,7 +24,7 @@ def vocabulary_impact(before: list[WosRecord], after: list[WosRecord],
     new = {record_key(record): record for record in after}
     if old.keys() != new.keys():
         return True, bool(ai_record_ids)
-    presets = {run["preset"] for run in runs}
+    presets = {preset for run in runs for preset in run_presets(run)}
     dedupe_changed = any(dedupe_match_key(old[key], preset) != dedupe_match_key(new[key], preset)
                          for preset in presets for key in old)
     ai_changed = any(_screening_signature(old[key]) != _screening_signature(new[key])

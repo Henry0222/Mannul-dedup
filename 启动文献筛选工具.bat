@@ -8,6 +8,11 @@ if exist "runtime\python\python.exe" (
     goto :finished
 )
 
+if exist "..\..\build\packaging-venv\Scripts\python.exe" (
+    "..\..\build\packaging-venv\Scripts\python.exe" main.py
+    goto :finished
+)
+
 py -3 -c "import sys" >nul 2>nul
 if %errorlevel%==0 (
     py -3 main.py

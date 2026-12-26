@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,18 @@ MULTI_VALUE_TAGS = {
 }
 
 
+def copy_metadata(value):
+    """Copy record metadata by cloning its JSON containers and sharing scalar values."""
+    kind = type(value)
+    if kind is dict:
+        return {key: copy_metadata(item) for key, item in value.items()}
+    if kind is list:
+        return [copy_metadata(item) for item in value]
+    if kind in (str, int, float, bool, type(None)):
+        return value
+    return deepcopy(value)
+
+
 @dataclass(slots=True)
 class WosRecord:
     fields: dict[str, list[str]]
@@ -21,6 +34,7 @@ class WosRecord:
     source_kind: str = "wos"
     source_format: str = "wos_tagged"
     internal_id: str = ""
+    field_provenance: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
     def values(self, tag: str) -> list[str]:
         return [v.strip() for v in self.fields.get(tag, []) if v.strip()]

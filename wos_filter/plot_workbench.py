@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,9 +18,11 @@ from .chart_export import PALETTES, validate_color, validate_export_settings
 from .basic_export import preferred_export_dir
 from .analysis_scope import AI_SCOPE, ANALYSIS_SCOPES, DEDUPE_SCOPE, RAW_SCOPE
 from .bibliometrics import has_citation_count
-from .plot_engine import PlotOptions, RANK_TYPES, TREND_TYPES, VIEW_LABELS, prepare_plot_data, render_figure
+from .plot_engine import (PlotOptions, RANK_TYPES, TREND_TYPES, VIEW_LABELS, collect_rank_data,
+                          prepare_plot_data, rank_plot_rows, render_figure)
 from .plot_layout import apply_layout, layout_artists
-from .year_filter import format_year_range, publication_year
+from .year_filter import format_year_range, parse_year_range, partition_records_by_year, publication_year, publication_year_bounds
+from .year_range_control import YearRangeControl
 
 
 COLOR_DEFAULTS = {"WOS": "#2F7295", "CNKI": "#70B9B2", "papers": "#2F7295",
@@ -30,12 +33,55 @@ COLOR_LABELS = {"WOS": "WOS", "CNKI": "CNKI", "papers": "发文量", "citations"
                 "英文": "英文", "中文": "中文"}
 
 
+def normalize_chart_settings(data: object) -> dict:
+    """Copy saved settings while ignoring malformed optional JSON values."""
+    result = dict(data) if isinstance(data, dict) else {}
+    for name in ("year_start", "year_end"):
+        value = result.get(name)
+        result[name] = str(value) if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
+    version = result.get("label_interval_version", 1)
+    if isinstance(version, str):
+        try:
+            version = float(version)
+        except ValueError:
+            version = 1
+    if (not isinstance(version, (int, float)) or isinstance(version, bool)
+            or (isinstance(version, float) and not math.isfinite(version))):
+        version = 1
+    result["label_interval_version"] = version
+    if result.get("label_interval") is None:
+        result["label_interval"] = "1"
+    if version < 2 and str(result.get("label_interval", "")) == "0":
+        result["label_interval"] = "1"
+    colors = result.get("colors")
+    result["colors"] = ({key: value for key, value in colors.items() if isinstance(value, str)}
+                        if isinstance(colors, dict) else {})
+    for name in ("trend_color", "ranking_color"):
+        if name in result and not isinstance(result[name], str):
+            result.pop(name)
+    for name in ("text_offsets", "legend_positions"):
+        positions = result.get(name)
+        result[name] = ({key: list(value) for key, value in positions.items()
+                         if isinstance(value, (list, tuple)) and len(value) == 2
+                         and all(isinstance(number, (int, float)) and not isinstance(number, bool)
+                                 and math.isfinite(number) for number in value)}
+                        if isinstance(positions, dict) else {})
+    names = result.get("legend_names")
+    result["legend_names"] = ({str(key): str(value) for key, value in names.items()
+                               if isinstance(value, (str, int, float, bool))}
+                              if isinstance(names, dict) else {})
+    return result
+
+
 class PlotWorkbench(ttk.Frame):
     def __init__(self, parent: tk.Widget, app) -> None:
         super().__init__(parent)
         self.app = app
         self.rows: list[dict] = []
         self.hidden_rows: set[int] = set()
+        self.rank_exclusions: dict[str, set[str]] = {}
+        self._rank_data: dict = {}
+        self._plot_years = (None, None)
         self._refresh_timer: str | None = None
         self._canvas_resize_timer: str | None = None
         self._canvas_size: tuple[int, int] | None = None
@@ -50,6 +96,9 @@ class PlotWorkbench(ttk.Frame):
         defaults = PlotOptions()
         self.scope_var = tk.StringVar(value=DEDUPE_SCOPE)
         self.source_var = tk.StringVar(value="全部数据库")
+        self.year_start_var = tk.StringVar()
+        self.year_end_var = tk.StringVar()
+        self._applied_years = ("", "")
         self.status_var = tk.StringVar(value="导入题录后即可查看图表；也可选择去重结果。")
         self.view_var = tk.StringVar(value="trend")
         self.metric_var = tk.StringVar(value="papers")
@@ -110,6 +159,9 @@ class PlotWorkbench(ttk.Frame):
         self.source_combo.pack(side="left", padx=5)
         self.source_combo.bind("<<ComboboxSelected>>", self.refresh)
         ttk.Button(filter_row, text="刷新", command=self.refresh).pack(side="right")
+        self.year_control = YearRangeControl(self, self.year_start_var, self.year_end_var,
+                                             on_apply=self.apply_year_scope, label="绘图年份")
+        self.year_control.pack(fill="x", pady=(0, 5))
         ttk.Label(self, textvariable=self.status_var, foreground="#52606D").pack(fill="x", pady=(0, 5))
 
         pane = tk.PanedWindow(self, orient="horizontal", sashwidth=5, bg="#D7DEE5", relief="flat")
@@ -220,14 +272,16 @@ class PlotWorkbench(ttk.Frame):
         self.chart.mpl_connect("button_release_event", self._drag_end)
         table_bar = ttk.Frame(data_frame)
         table_bar.pack(fill="x", pady=(4, 0))
-        ttk.Label(table_bar, text="绘图数据 · 双击首列切换是否绘制", foreground="#52606D").pack(side="left")
-        ttk.Button(table_bar, text="全部显示", command=self._show_all_rows).pack(side="right")
+        self.table_hint = tk.StringVar()
+        ttk.Label(table_bar, textvariable=self.table_hint, foreground="#52606D").pack(side="left")
+        ttk.Button(table_bar, text="恢复默认", command=self._show_all_rows).pack(side="right")
         self.table = ttk.Treeview(data_frame, show="headings")
         table_scroll = ttk.Scrollbar(data_frame, orient="vertical", command=self.table.yview)
         self.table.configure(yscrollcommand=table_scroll.set)
         table_scroll.pack(side="right", fill="y")
         self.table.pack(fill="both", expand=True)
-        self.table.bind("<Double-1>", self._toggle_row)
+        self.table.bind("<ButtonRelease-1>", self._toggle_row)
+        self.table.bind("<space>", self._toggle_selected_row)
 
         watched = [self.top_n_var, self.pie_top_n_var, self.group_var, self.trend_group_var, self.keyword_source_var,
                    self.orientation_var, self.high_position_var, self.year_interval_var,
@@ -436,6 +490,32 @@ class PlotWorkbench(ttk.Frame):
             pie_start=colors["pie_start"], pie_end=colors["pie_end"],
         )
 
+    def clear_year_scope(self) -> None:
+        self._applied_years = ("", "")
+        self.year_start_var.set("")
+        self.year_end_var.set("")
+
+    def apply_year_scope(self) -> None:
+        years = self.year_start_var.get().strip(), self.year_end_var.get().strip()
+        try:
+            parse_year_range(*years)
+        except ValueError as exc:
+            messagebox.showwarning("绘图年份", str(exc), parent=self.app.root)
+            return
+        if years == self._applied_years:
+            return
+        previous = self._applied_years
+        self._applied_years = years
+        settings = self.settings()
+        try:
+            self.app.workspace_store.save_view({**self.app.project_data, "chart_settings": settings})
+        except OSError as exc:
+            self._applied_years = previous
+            messagebox.showerror("无法保存绘图年份", str(exc), parent=self.app.root)
+            return
+        self.app.project_data["chart_settings"] = settings
+        self.refresh()
+
     def refresh(self, _event=None) -> None:
         if self._building:
             return
@@ -444,6 +524,7 @@ class PlotWorkbench(ttk.Frame):
             self.after_cancel(self._refresh_timer)
             self._refresh_timer = None
         preview_records = self.app.parsed.records if self.scope_var.get() == RAW_SCOPE and self.app.parsed else self.app.records
+        self.year_control.set_bounds(publication_year_bounds(preview_records))
         sources = sorted({record.source_kind for record in preview_records})
         choices = ("全部数据库", *sources)
         self.source_combo.configure(values=choices)
@@ -454,8 +535,7 @@ class PlotWorkbench(ttk.Frame):
             raw_scope = self.scope_var.get() == RAW_SCOPE
             records, start, end = self.app._scoped_records(include_excluded=raw_scope)
             options = self._plot_options()
-            options.year_start = start
-            options.year_end = end
+            chart_start, chart_end = parse_year_range(*self._applied_years)
         except ValueError as exc:
             self._empty(str(exc))
             return
@@ -472,6 +552,15 @@ class PlotWorkbench(ttk.Frame):
             records = [record for record in records if record.source_kind == self.source_var.get()]
         if options.view == "cited_authors":
             records = [record for record in records if record.source_kind == "wos"]
+        self.year_control.set_bounds(publication_year_bounds(records))
+        start = max(value for value in (start, chart_start) if value is not None) if start or chart_start else None
+        end = min(value for value in (end, chart_end) if value is not None) if end or chart_end else None
+        if start is not None and end is not None and start > end:
+            self._empty("绘图年份与当前题录的年份范围没有交集。")
+            return
+        records, _, _ = partition_records_by_year(records, start, end)
+        self._plot_years = start, end
+        options.year_start, options.year_end = self._plot_years
         citation_note = ""
         if options.metric in {"citations", "both"} or options.view == "cited_authors":
             available = sum(has_citation_count(record) for record in records)
@@ -494,7 +583,12 @@ class PlotWorkbench(ttk.Frame):
             f"{len(records)} 条题录，{sum(publication_year(r) is None for r in records)} 条年份未知{citation_note}{label_note}。"
         )
         try:
-            self.rows = prepare_plot_data(records, options)
+            self._rank_data = {}
+            if options.view == "trend":
+                self.rows = prepare_plot_data(records, options)
+            else:
+                self._rank_data = collect_rank_data(records, options)
+                self.rows = rank_plot_rows(self._rank_data, options, self.rank_exclusions.get(options.view, ()))
             self.hidden_rows.clear()
             self._populate_table()
             self._render(options)
@@ -504,6 +598,7 @@ class PlotWorkbench(ttk.Frame):
     def _empty(self, message: str) -> None:
         self.status_var.set(message)
         self.rows = []
+        self._rank_data = {}
         self.hidden_rows.clear()
         self.table.delete(*self.table.get_children())
         self.figure.clear()
@@ -514,16 +609,22 @@ class PlotWorkbench(ttk.Frame):
     def _populate_table(self) -> None:
         self.table.delete(*self.table.get_children())
         is_trend = self.view_var.get() == "trend"
+        removed = len(self.rank_exclusions.get(self.view_var.get(), ()))
+        hint = "绘图数据 · 点击首列切换" if is_trend else "绘图数据 · 取消后下一名自动补入"
+        self.table_hint.set(hint + (f" · 已排除 {removed} 项" if removed and not is_trend else ""))
         yearly = self.chart_type_var.get() in {"yearly_bar", "yearly_line"}
         fields = ("show", "year", "source", "papers", "citations") if is_trend else (
             ("show", "name", "year", "source", "papers", "citations") if yearly else
             ("show", "name", "source", "papers", "citations"))
-        labels = {"show": "绘制", "name": "名称", "year": "年份", "source": "数据库 / 语言",
+        labels = {"show": "绘制", "name": "名称", "year": "年份", "source": "分组",
                   "papers": "发文/频次", "citations": "引用量"}
+        widths = {"show": 52, "name": 210, "year": 64, "source": 78, "papers": 84, "citations": 78}
         self.table.configure(columns=fields)
         for field in fields:
             self.table.heading(field, text=labels[field])
-            self.table.column(field, width=45 if field == "show" else 210 if field == "name" else 85,
+            flexible = field == "name" or (is_trend and field == "source")
+            self.table.column(field, width=widths[field], minwidth=78 if field == "name" else widths[field],
+                              stretch=flexible,
                               anchor="w" if field == "name" else "center")
         for index, row in enumerate(self.rows[:500]):
             self.table.insert("", "end", iid=str(index), values=tuple(
@@ -533,10 +634,22 @@ class PlotWorkbench(ttk.Frame):
     def _toggle_row(self, event) -> None:
         if self.table.identify_column(event.x) != "#1":
             return
+        item = self.table.identify_row(event.y)
+        if item:
+            self._toggle_plot_index(int(item))
+
+    def _toggle_selected_row(self, _event) -> str:
         selection = self.table.selection()
-        if not selection:
+        if selection:
+            self._toggle_plot_index(int(selection[0]))
+        return "break"
+
+    def _toggle_plot_index(self, index: int) -> None:
+        view = self.view_var.get()
+        if view != "trend":
+            self.rank_exclusions.setdefault(view, set()).add(self.rows[index]["name"])
+            self._refresh_rank_rows()
             return
-        index = int(selection[0])
         if index in self.hidden_rows:
             self.hidden_rows.remove(index)
         else:
@@ -545,9 +658,24 @@ class PlotWorkbench(ttk.Frame):
         self._render()
 
     def _show_all_rows(self) -> None:
+        view = self.view_var.get()
+        if view != "trend":
+            self.rank_exclusions.pop(view, None)
+            self._refresh_rank_rows()
+            return
         self.hidden_rows.clear()
         self._populate_table()
         self._render()
+
+    def _refresh_rank_rows(self) -> None:
+        try:
+            options = self._plot_options()
+            options.year_start, options.year_end = self._plot_years
+            self.rows = rank_plot_rows(self._rank_data, options, self.rank_exclusions.get(options.view, ()))
+            self._populate_table()
+            self._render(options)
+        except ValueError as exc:
+            self.status_var.set(str(exc))
 
     def _selected_rows(self) -> list[dict]:
         return [row for index, row in enumerate(self.rows) if index not in self.hidden_rows]
@@ -713,27 +841,31 @@ class PlotWorkbench(ttk.Frame):
                  "show_grid", "show_axis", "x_axis", "y_axis", "y2_axis", "show_labels", "base_size",
                  "label_size", "label_interval", "year_angle", "institution_angle", "width", "height", "dpi", "palette")
         result = {name: getattr(self, f"{name}_var").get() for name in names}
+        result["year_start"], result["year_end"] = self._applied_years
         result["colors"] = {name: var.get() for name, var in self.color_vars.items()}
         result["text_offsets"] = self.text_offsets
         result["legend_positions"] = self.legend_positions
         result["legend_names"] = self.legend_names.copy()
+        result["rank_exclusions"] = {view: sorted(names) for view, names in self.rank_exclusions.items() if names}
         result["label_interval_version"] = 2
         return result
 
-    def load_settings(self, data: dict | None) -> None:
-        data = dict(data or {})
-        if data.get("label_interval_version", 1) < 2 and str(data.get("label_interval", "")) == "0":
-            data["label_interval"] = "1"
-        data.setdefault("label_interval", "1")
+    def load_settings(self, data: object) -> None:
+        data = normalize_chart_settings(data)
         if data.get("palette") == "经典蓝橙" and data.get("colors", {}).get("papers") == "#4C78A8":
             data = {**data, "palette": "湖蓝薄荷", "colors": dict(COLOR_DEFAULTS)}
         self._building = True
+        self._applied_years = data["year_start"], data["year_end"]
+        exclusions = data.get("rank_exclusions")
+        self.rank_exclusions = ({view: {name for name in names if isinstance(name, str)}
+                                 for view, names in exclusions.items() if isinstance(names, list)}
+                                if isinstance(exclusions, dict) else {})
         for name, value in data.items():
             variable = getattr(self, f"{name}_var", None)
-            if variable is not None:
+            if variable is not None and value is not None and isinstance(value, (str, int, float, bool)):
                 try:
                     variable.set(value)
-                except tk.TclError:
+                except (tk.TclError, TypeError, ValueError):
                     pass
         saved_colors = dict(data.get("colors", {}))
         if "trend_color" in data:

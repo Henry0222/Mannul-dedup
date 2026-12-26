@@ -15,6 +15,7 @@ from .vos_defaults import (BUILD_KEYS, apply_graph_defaults, graph_defaults_path
 from .vos_network import (CITED_TYPES, NETWORK_TYPES, build_vos_network, filter_vos_network, inherit_vos_parameters,
                           node_citation_coverage, save_vos_network)
 from .vos_viewer import launch_viewer
+from .window_position import frame_handle
 from .source_labels import SOURCE_LABELS
 from .vos_record_filter import (ALL_TITLES, TITLE_CHOICES, filter_vos_records)
 
@@ -142,6 +143,8 @@ class VOSPanel(ttk.Frame):
                 "excluded_labels": self.excluded_labels}
 
     def restore(self, settings: dict) -> None:
+        from .vos_settings import prepare_vos_settings
+        settings = prepare_vos_settings(settings)
         if self._settings_timer is not None:
             self.after_cancel(self._settings_timer)
             self._settings_timer = None
@@ -154,9 +157,7 @@ class VOSPanel(ttk.Frame):
             save_preferences(self.app.app_dir, desktop_exe=old_exe)
         self.desktop_exe = saved_exe if isinstance(saved_exe, str) else ""
         if not settings:
-            settings = global_preferences.get("build", {})
-        if not isinstance(settings, dict):
-            settings = {}
+            settings = prepare_vos_settings(global_preferences.get("build"))
         for check in self.database_checks.values():
             check.destroy()
         self.database_vars.clear()
@@ -233,7 +234,7 @@ class VOSPanel(ttk.Frame):
             source = "author_plus" if self.keyword_var.get() == "作者 + Keywords Plus" else "author"
             key = (self.app.project_data["id"], self.app.project_data.get("import_generation"),
                    len(records), kind, source, self.min_var.get(), self.max_var.get(),
-                   self.scope_var.get(), self.app.year_start_var.get(), self.app.year_end_var.get(),
+                   self.scope_var.get(), self.app._current_year_scope(),
                    tuple(sorted(kind for kind, var in self.database_vars.items() if var.get())),
                    self.title_language_var.get())
             if key == self._preview_key:
@@ -321,7 +322,7 @@ class VOSPanel(ttk.Frame):
     def create_map(self):
         try:
             path, data, kind = self._save_current_map()
-            launch_viewer(path)
+            launch_viewer(path, owner_handle=frame_handle(self.app.root))
             nodes, links = len(data["network"]["items"]), len(data["network"]["links"])
             self.status_var.set(f"已建立 {nodes} 个节点、{links} 条连线；调整会自动保存至 {path.name}")
             self.app._log(f"VOS {NETWORK_TYPES[kind]}：{nodes} 个节点、{links} 条连线；{path}")
@@ -387,7 +388,7 @@ class VOSPanel(ttk.Frame):
         path = Path(self.app.project_data.get("last_vos_path", ""))
         if path.is_file():
             try:
-                launch_viewer(path)
+                launch_viewer(path, owner_handle=frame_handle(self.app.root))
             except (RuntimeError, OSError) as exc:
                 messagebox.showerror("VOS 图谱", str(exc), parent=self.app.root)
         else:

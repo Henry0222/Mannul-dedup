@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Callable
 
 from .models import Classification, DuplicateEntry, WosRecord
-from .wos import build_citespace_text
+from .basic_export import export_basic_records
+from .wos import plos_article_doi
 from .year_filter import format_year_range
 
 
@@ -43,7 +44,7 @@ def record_to_row(record: WosRecord, result: Classification) -> dict[str, object
         "摘要": record.abstract,
         "作者关键词": record.text("DE"),
         "Keywords Plus": record.text("ID"),
-        "DOI": record.text("DI"),
+        "DOI": plos_article_doi(record.values("DI")) or record.text("DI"),
         "来源数据库": record.source_kind,
         "来源格式": record.source_format,
         "数据库编号": record.text("UT"),
@@ -92,8 +93,7 @@ def export_results(
 
     relevant_records = [r for r in records if results[r.record_id].final_decision == "relevant"]
     citespace_path = output_dir / f"download_relevant_{timestamp}.txt"
-    with citespace_path.open("w", encoding="utf-8", newline="\n") as handle:
-        handle.write(build_citespace_text(header, relevant_records))
+    export_basic_records(citespace_path, relevant_records, header, allow_empty=True)
 
     audit_source = Path(audit_log_path)
     final_audit_path = output_dir / "筛选审核日志.jsonl"

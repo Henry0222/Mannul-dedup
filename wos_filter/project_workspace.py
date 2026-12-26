@@ -9,8 +9,15 @@ import re
 import uuid
 from datetime import datetime
 from pathlib import Path
+from copy import deepcopy
+from dataclasses import replace
 
-from .models import DuplicateEntry, WosRecord
+from .models import DuplicateEntry, WosRecord, copy_metadata
+
+try:
+    import orjson
+except ImportError:
+    orjson = None
 
 
 def record_key(record: WosRecord) -> str:
@@ -19,25 +26,136 @@ def record_key(record: WosRecord) -> str:
 
 
 def record_to_json(record: WosRecord) -> dict:
-    return {
+    result = {
         "fields": record.fields, "raw_block": record.raw_block,
         "source_file": record.source_file, "source_index": record.source_index,
         "source_kind": record.source_kind, "source_format": record.source_format,
     }
+    if record.field_provenance:
+        result["field_provenance"] = copy_metadata(record.field_provenance)
+    return result
 
 
 def record_from_json(item: dict) -> WosRecord:
-    return WosRecord(
+    from .wos import repair_interchange_record
+    record = WosRecord(
         fields={str(k): [str(v) for v in values] for k, values in item["fields"].items()},
         raw_block=str(item["raw_block"]), source_file=str(item["source_file"]),
         source_index=int(item["source_index"]), source_kind=str(item.get("source_kind", "wos")),
         source_format=str(item.get("source_format", "wos_tagged")),
+        field_provenance=item.get("field_provenance", {}),
     )
+    return repair_interchange_record(record)
 
 
 def active_records(project: dict, records: list[WosRecord]) -> list[WosRecord]:
     excluded = set(project.get("excluded_keys", []))
-    return [record for record in records if record_key(record) not in excluded]
+    retained = [record for record in records if record_key(record) not in excluded]
+    return _enrich_reviewed_affiliations(project, records, retained)
+
+
+def resolved_file_results(project: dict, records: list[WosRecord]) -> list[dict]:
+    """Display recovered database identities without rewriting saved imports."""
+    sources: dict[str, set[str]] = {}
+    for row in records:
+        sources.setdefault(row.source_file, set()).add(row.source_kind)
+    result = deepcopy(project.get("file_results", []))
+    for item in result:
+        kinds = sources.get(item.get("path", ""), set())
+        if len(kinds) == 1:
+            item["source"] = next(iter(kinds))
+        elif kinds:
+            item["source"] = "mixed"
+    return result
+
+
+def _enrich_reviewed_affiliations(project: dict, records: list[WosRecord],
+                                  retained: list[WosRecord]) -> list[WosRecord]:
+    """Union addresses only from operator-approved duplicates, on derived copies.
+
+    Source records, project JSON and review decisions stay unchanged. C3 labels
+    derived from a donor's C1 are explicitly traced as such in field_provenance.
+    Conflicting bibliographic identifiers are never overwritten.
+    """
+    from .institution_fields import institution_terms
+    from .address_fields import record_address_terms, institution_address_terms, country_address_terms
+    by_key = {record_key(row): row for row in records}
+    parent: dict[str, str] = {}
+    def root(key: str) -> str:
+        parent.setdefault(key, key)
+        while parent[key] != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+    for run in project.get("runs", []):
+        if not run.get("applied"):
+            continue
+        for group in run.get("groups", []):
+            keys = [key for key in group.get("record_keys", []) if key in by_key]
+            if group.get("status") != "deduped" or group.get("primary") not in keys:
+                continue
+            for key in keys[1:]:
+                parent[root(key)] = root(keys[0])
+    components: dict[str, list[WosRecord]] = {}
+    for key in parent:
+        components.setdefault(root(key), []).append(by_key[key])
+    retained_counts: dict[str, int] = {}
+    for row in retained:
+        key = record_key(row)
+        if key in parent:
+            component = root(key)
+            retained_counts[component] = retained_counts.get(component, 0) + 1
+    result = []
+    for row in retained:
+        key = record_key(row)
+        if key not in parent or retained_counts[root(key)] != 1:
+            result.append(row)
+            continue
+        derived = replace(row, fields={tag: list(values) for tag, values in row.fields.items()},
+                          field_provenance=copy_metadata(row.field_provenance))
+        derived.fields["C1"] = record_address_terms(row)
+        primary_institutions = institution_terms(row)
+        derived.fields["C3"] = primary_institutions or institution_address_terms(row)
+        if not primary_institutions:
+            derived.field_provenance.setdefault("C3", []).extend({
+                "value": value, "source_file": row.source_file, "source_index": row.source_index,
+                "source_field": "C1", "reviewed_duplicate": True,
+            } for value in derived.fields["C3"])
+        needs_country_union = any(member.values("CO") for member in components[root(key)])
+        if needs_country_union:
+            derived.fields["CO"] = list(dict.fromkeys([*row.values("CO"),
+                *(country for address in record_address_terms(row) for country in country_address_terms(address))]))
+            derived.field_provenance.setdefault("CO", []).extend({
+                "value": value, "source_file": row.source_file, "source_index": row.source_index,
+                "source_field": "C1", "reviewed_duplicate": True,
+            } for value in derived.fields["CO"] if value not in row.values("CO"))
+        for donor in components[root(key)]:
+            if record_key(donor) == key:
+                continue
+            values_by_tag = {"C1": record_address_terms(donor),
+                             "C3": institution_terms(donor) or institution_address_terms(donor),
+                             "CO": [*donor.values("CO"),
+                                    *(country for address in record_address_terms(donor)
+                                      for country in country_address_terms(address))] if needs_country_union else []}
+            for tag, values in values_by_tag.items():
+                seen = {value.strip().casefold() for value in derived.fields.get(tag, [])}
+                for value in values:
+                    if value.strip().casefold() in seen:
+                        continue
+                    derived.fields.setdefault(tag, []).append(value)
+                    seen.add(value.strip().casefold())
+                    derived.field_provenance.setdefault(tag, []).append({
+                        "value": value, "source_file": donor.source_file,
+                        "source_index": donor.source_index,
+                        "source_field": "C1" if ((tag == "C3" and not donor.values("C3"))
+                                                  or (tag == "CO" and value not in donor.values("CO"))) else tag,
+                        "reviewed_duplicate": True,
+                    })
+        for tag in ("C1", "C3"):
+            if not derived.fields.get(tag):
+                derived.fields.pop(tag, None)
+        result.append(derived)
+    return result
 
 
 def duplicate_entries(project: dict, records: list[WosRecord]) -> list[DuplicateEntry]:
@@ -46,26 +164,32 @@ def duplicate_entries(project: dict, records: list[WosRecord]) -> list[Duplicate
     for run in project.get("runs", []):
         if not run.get("applied"):
             continue
-        for group in run.get("groups", []):
-            if group.get("status") != "deduped":
-                continue
-            primary = by_key.get(group.get("primary"))
+        groups = [group for group in run.get("groups", []) if group.get("status") == "deduped"]
+        kept_keys = {}
+        for group in reversed(groups):
+            primary = group["primary"]
+            for key in group["record_keys"]:
+                if key != primary:
+                    kept_keys[key] = kept_keys.get(primary, primary)
+        for group in groups:
+            primary_key = group["primary"]
+            primary = by_key.get(kept_keys.get(primary_key, primary_key))
             if primary is None:
                 continue
             for key in group["record_keys"]:
-                if key == group["primary"] or key not in by_key:
+                if key == primary_key or key not in by_key:
                     continue
                 duplicate = by_key[key]
                 entries.append(DuplicateEntry(
                     duplicate_record_id=duplicate.record_id,
-                    kept_record_id=primary.record_id, reason=run["preset"],
+                    kept_record_id=primary.record_id, reason=group.get("preset", run["preset"]),
                     duplicate_source=duplicate.source_file, kept_source=primary.source_file,
                 ))
     return entries
 
 
 class WorkspaceStore:
-    VIEW_FIELDS = ("query", "year_start", "year_end", "auto_keyword", "chart_settings",
+    VIEW_FIELDS = ("query", "year_start", "year_end", "needs_dedupe", "auto_keyword", "chart_settings",
                    "vos_settings", "last_vos_path", "chart_export_dir")
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
@@ -129,7 +253,15 @@ class WorkspaceStore:
 
     def load(self, project_id: str) -> dict:
         project_path = self._project_path(project_id)
-        project = json.loads(project_path.read_text(encoding="utf-8"))
+        data = project_path.read_bytes()
+        if orjson is not None:
+            try:
+                project = orjson.loads(data)
+            except orjson.JSONDecodeError:
+                project = json.loads(data)
+        else:
+            project = json.loads(data)
+        del data
         view_path = project_path.with_name("view.json")
         if view_path.exists() and view_path.stat().st_mtime_ns >= project_path.stat().st_mtime_ns:
             view = json.loads(view_path.read_text(encoding="utf-8"))

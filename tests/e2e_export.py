@@ -62,7 +62,7 @@ EF
     results = {
         "WOS:0001": Classification(
             "WOS:0001", "relevant", .96, "题名与关键词明确相关",
-            missing_information=["Jev 测试说明"],
+            missing_information=["测试说明"],
         ),
         "WOS:0002": Classification(
             "WOS:0002", "irrelevant", .92, "属于医学影像", exclusion_reason="命中排除主题"
@@ -76,9 +76,9 @@ EF
     output = export_results(
         Path.cwd(), root / "output", parsed.header, records, results, duplicates,
         "TS=((artificial intelligence OR machine learning) AND education) NOT TS=(medical)",
-        "jev-latest", datetime.now(), audit,
-        node_executable=r"C:\Users\Admin\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe",
-        node_modules=r"C:\Users\Admin\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\node_modules",
+        "deepseek-flash", datetime.now(), audit,
+        node_executable=Path.home() / r".cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe",
+        node_modules=Path.home() / r".cache\codex-runtimes\codex-primary-runtime\dependencies\node\node_modules",
         diagnostics_dir=root / "diagnostics",
         year_start=2023,
         year_end=2025,

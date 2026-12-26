@@ -14,7 +14,6 @@ from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
 from tkinter import BOTH, END, LEFT, RIGHT, VERTICAL, W, X, Y, filedialog, messagebox
 import tkinter as tk
 from tkinter import ttk
@@ -36,29 +35,15 @@ from .deepseek import (
     classify_with_cache as classify_with_deepseek_cache,
     load_api_key as load_deepseek_api_key,
 )
-from .jev import (
-    API_KEY_ENV as JEV_API_KEY_ENV,
-    API_KEY_FILENAME as JEV_API_KEY_FILENAME,
-    API_KEY_PLACEHOLDER as JEV_API_KEY_PLACEHOLDER,
-    DEFAULT_MODEL as JEV_MODEL,
-    ApiKeyError as JevApiKeyError,
-    JevClient,
-    classify_with_cache as classify_with_jev_cache,
-    load_api_key as load_jev_api_key,
-)
-from .hybrid import (
-    DEFAULT_DEEPSEEK_REVIEW_CONCURRENCY,
-    HybridClient,
-    classify_with_cache as classify_with_hybrid_cache,
-)
 from .exporter import DISPLAY_DECISION, export_results
 from .file_drop import expand_bibliography_inputs, normalized_path_key
 from .models import Classification, DuplicateEntry, WosRecord
 from .source_import import ImportFileSummary, ImportFormatError, import_one
-from .citation_backfill import backfill_citation_fields
-from .project_workspace import WorkspaceStore, active_records, duplicate_entries, record_from_json, record_key, record_to_json
-from .dedupe_review import PRESET_LABELS, apply_review, new_run
-from .dedupe_review import auto_review_run
+from .project_workspace import WorkspaceStore, active_records, duplicate_entries, record_key, record_to_json
+from .project_loading import PreparedProject, normalize_records, prepare_project
+from .project_workspace import resolved_file_results
+from .vos_settings import prepare_vos_settings
+from .dedupe_review import PRESET_LABELS, apply_review, new_automatic_run
 from .basic_export import default_export_name, preferred_export_dir, export_basic_records
 from .source_labels import SOURCE_LABELS
 from .analysis_scope import DEDUPE_SCOPE, RAW_SCOPE
@@ -66,22 +51,23 @@ from .plot_workbench import PlotWorkbench
 from .vos_panel import VOSPanel
 from .import_preview import ImportPreviewWindow
 from .plain_merge import PlainMergeWindow
-from .merge_scope import historical_snapshot
 from .vocabulary import _key, merge_vocabulary
 from .vocabulary_impact import vocabulary_impact
 from .shared_vocabulary import SharedVocabularyStore, SHARED_KINDS
 from .vocabulary_review import list_merge_pairs
 from . import ui_theme as ui
-from .wos import ParsedWos, find_doi_conflicts
-from .year_filter import format_year_range, parse_year_range, partition_records_by_year, publication_year
+from . import __version__
+from .wos import ParsedWos
+from .year_filter import (format_year_range, parse_year_range, partition_records_by_year,
+                          publication_year, publication_year_bounds)
+from .year_range_control import YearRangeControl
+from .window_position import install as install_window_positioning
 
 
 APP_TITLE = "多来源文献相关性筛选工具"
-APP_VERSION = "1.25.0"
-PROVIDER_HYBRID = "Jev + DeepSeek 复核"
-PROVIDER_JEV = "TypeSafe Jev"
+APP_VERSION = __version__
 PROVIDER_DEEPSEEK = "DeepSeek"
-DEFAULT_WORKERS = 16
+DEFAULT_WORKERS = 8
 MAX_WORKERS = 32
 
 
@@ -104,6 +90,7 @@ def get_resource_dir() -> Path:
 def ask_project_name(parent: tk.Tk, title: str, initial: str = "") -> str | None:
     """Project dialog sized to its text and controls at the current DPI scale."""
     dialog = tk.Toplevel(parent)
+    dialog.withdraw()
     dialog.title(title)
     dialog.configure(bg=ui.BG)
     dialog.resizable(True, True)
@@ -144,11 +131,8 @@ def ask_project_name(parent: tk.Tk, title: str, initial: str = "") -> str | None
     width = min(max(430, dialog.winfo_reqwidth() + 12), max(320, virtual_w - 48))
     height = min(max(245, dialog.winfo_reqheight() + 12), max(220, virtual_h - 72))
     dialog.minsize(min(width, dialog.winfo_reqwidth()), min(height, dialog.winfo_reqheight()))
-    x = parent.winfo_rootx() + (parent.winfo_width() - width) // 2
-    y = parent.winfo_rooty() + (parent.winfo_height() - height) // 2
-    x = max(virtual_x + 12, min(x, virtual_x + virtual_w - width - 12))
-    y = max(virtual_y + 12, min(y, virtual_y + virtual_h - height - 12))
-    dialog.geometry(f"{width}x{height}+{x}+{y}")
+    dialog.geometry(f"{width}x{height}")
+    dialog.deiconify()
     dialog.grab_set()
     entry.focus_set()
     entry.selection_range(0, END)
@@ -157,8 +141,9 @@ def ask_project_name(parent: tk.Tk, title: str, initial: str = "") -> str | None
 
 
 class WosFilterApp:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, *, background_projects: bool = False) -> None:
         self.root = root
+        install_window_positioning(root)
         self.app_dir = get_app_dir()
         self.root.title(f"{APP_TITLE} {APP_VERSION}")
         icon_path = get_resource_dir() / "assets" / "app_icon.png"
@@ -172,11 +157,17 @@ class WosFilterApp:
         self.root.geometry("1360x850")
         self.workspace_store = WorkspaceStore(Path(os.environ.get("MANNUL_WORKSPACE_ROOT", str(self.app_dir / "data" / "projects"))))
         self.shared_vocabulary = SharedVocabularyStore(self.workspace_store.root.parent / "shared_vocabulary.json")
-        self.project_data = self.workspace_store.load(self.workspace_store.last_project_id())
+        project_id = self.workspace_store.last_project_id()
+        self.project_data = {"id": project_id}
+        self._background_projects = background_projects
+        self._project_ready = False
+        self._project_loading = False
+        self._project_names: dict[str, str] = {}
         self.raw_records: list[WosRecord] = []
         self._normalized_cache_key: tuple | None = None
         self._normalized_cache_records: list[WosRecord] = []
         self._normalized_cache_report: dict = {}
+        self.merge_catalog_preview: tuple[dict | None, dict] = (None, {})
         self._normalized_cache_doi_conflicts: list[dict[str, object]] = []
         self.project_ids: list[str] = []
         self.files: list[str] = []
@@ -194,8 +185,8 @@ class WosFilterApp:
         self.year_end: int | None = None
         self.year_excluded_count = 0
         self.year_unknown_count = 0
-        self.provider_used = PROVIDER_HYBRID
-        self.model_used = f"{JEV_MODEL} -> {DEEPSEEK_MODEL}"
+        self.provider_used = PROVIDER_DEEPSEEK
+        self.model_used = DEEPSEEK_MODEL
         self.started_at = datetime.now()
         self.audit_log_path = self.app_dir / "data" / "audit_pending.jsonl"
         self.last_output: Path | None = None
@@ -206,6 +197,8 @@ class WosFilterApp:
         self.cancel_event = threading.Event()
         self.running = False
         self.drop_enabled = False
+        self.import_preview_window: ImportPreviewWindow | None = None
+        self._observed_year_bounds: tuple[int, int] | None = None
         self.literature_window: tk.Toplevel | None = None
         self.literature_tree: ttk.Treeview | None = None
         self._chart_dirty = True
@@ -213,9 +206,44 @@ class WosFilterApp:
         self._build_ui()
         self.root.bind_all("<MouseWheel>", self._route_mouse_wheel, add="+")
         self.root.bind("<Configure>", self._resize_file_table)
-        self._load_project(self.project_data["id"], loaded=self.project_data)
+        if background_projects:
+            self._refresh_project_list()
+            self._open_project_in_background(project_id)
+        else:
+            self._load_project(project_id)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._poll_events()
+
+    def check_updates(self, manual=True):
+        if self.update_button.instate(["disabled"]):
+            self._manual_check |= manual
+            return
+        self._manual_check = manual
+        self.update_button.configure(text="正在检查更新…", state="disabled")
+
+        def worker():
+            try:
+                from .update_check import check
+                result = check(APP_VERSION)
+            except (OSError, ValueError, TypeError, AttributeError, EOFError):
+                result = False
+            self.events.put(("update_result", result))
+
+        threading.Thread(target=worker, daemon=True, name="check-updates").start()
+
+    def _show_update(self, result):
+        self.update_button.configure(text="检查更新", state="normal")
+        if result:
+            import webbrowser
+            version, url = result
+            if messagebox.askyesno("发现新版本", f"当前版本 {APP_VERSION}，可更新到 {version}。\n打开 GitHub 下载页面？",
+                                   parent=self.root):
+                webbrowser.open(url)
+        elif self._manual_check:
+            if result is False:
+                messagebox.showwarning("检查更新", "无法获取 GitHub 版本信息，请稍后重试。", parent=self.root)
+            else:
+                messagebox.showinfo("检查更新", f"未发现比 {APP_VERSION} 更新的 1.x 正式版。", parent=self.root)
 
     def _build_ui(self) -> None:
         style = ttk.Style()
@@ -324,13 +352,17 @@ class WosFilterApp:
                   style="Sidebar.TLabel", wraplength=190,
                   foreground=ui.MUTED).pack(anchor=W, pady=(14, 0))
 
+        self.update_button = ttk.Button(sidebar, text="检查更新", style="Sidebar.TButton",
+                                        command=self.check_updates)
+        self.update_button.pack(fill=X, pady=(8, 0))
+
         main = ttk.Frame(shell, padding=(17, 17, 18, 14))
         main.pack(side=LEFT, fill=BOTH, expand=True)
         self.project_title = ttk.Label(main, text="", style="Title.TLabel")
         self.project_title.pack(anchor=W)
         ttk.Label(
             main,
-            text="拖入文件后自动识别来源并按题名排序；查找重复后逐组核查，再统一去重。",
+            text="拖入文件后自动识别来源。点击「一键去重」处理当前年份范围内的题录。",
             style="Hint.TLabel",
         ).pack(anchor=W, pady=(4, 12))
         self.tabs = ttk.Notebook(main, style="Main.TNotebook")
@@ -390,28 +422,31 @@ class WosFilterApp:
                      font=("Microsoft YaHei UI", 24, "bold")).pack(anchor=W, pady=(1, 0))
             tk.Label(card, text=detail, bg=background, fg="#69868A",
                      font=("Microsoft YaHei UI", 8)).pack(anchor=W)
-        ttk.Label(workspace, text="导入成功 = 去重移除 + 目前保留；只计入已应用的去重结果，年份筛选不改变项目总量。",
-                  style="Hint.TLabel").pack(anchor=W, pady=(0, 9))
+        self.workspace_year_control = YearRangeControl(
+            workspace, self.year_start_var, self.year_end_var, on_apply=self.apply_year_scope,
+            enabled=lambda: not self.running)
+        self.workspace_year_control.pack(fill=X, pady=(4, 0))
+
+        dedupe_bar = ttk.Frame(workspace)
+        dedupe_bar.pack(fill=X, pady=(7, 5))
+        self.one_click_dedupe_button = ttk.Button(
+            dedupe_bar, text="一键去重", style="Primary.TButton", command=self.one_click_dedupe)
+        self.one_click_dedupe_button.pack(side=LEFT, padx=(0, 4))
+        ttk.Button(dedupe_bar, text="导出当前题录…", command=self.export_basic).pack(side=RIGHT)
+        self.dedupe_summary_var = tk.StringVar(value="尚未运行去重。")
+        ttk.Label(workspace, textvariable=self.dedupe_summary_var, style="Hint.TLabel").pack(anchor=W, pady=(0, 11))
 
         self.file_box = ttk.LabelFrame(workspace, text="题录文件清单", padding=8)
         self.file_box.pack(fill=X)
-        file_toolbar = ttk.Frame(self.file_box)
-        file_toolbar.pack(fill=X)
-        ttk.Label(file_toolbar, text="↓ 将题录文件或文件夹拖到下方清单",
-                  style="Hint.TLabel").pack(anchor=W, pady=(0, 9))
-        file_actions = ttk.Frame(file_toolbar)
-        file_actions.pack(fill=X)
-        ttk.Button(file_actions, text="选择文件…", style="Primary.TButton",
+        self.file_actions = ttk.Frame(self.file_box)
+        self.file_actions.pack(fill=X)
+        ttk.Button(self.file_actions, text="选择文件…", style="Primary.TButton",
                    command=self.choose_files).pack(side=LEFT, padx=(0, 7))
-        ttk.Button(file_actions, text="仅转换格式并合并…",
-                   command=lambda: PlainMergeWindow(self)).pack(side=LEFT)
-        file_review_actions = ttk.Frame(file_toolbar)
-        file_review_actions.pack(fill=X, pady=(7, 0))
-        ttk.Button(file_review_actions, text="查看题录列表…",
-                   command=self.open_literature_list).pack(side=LEFT, padx=(0, 7))
-        ttk.Button(file_review_actions, text="查看导入预览",
+        ttk.Button(self.file_actions, text="仅转换格式并合并…",
+                   command=lambda: PlainMergeWindow(self)).pack(side=LEFT, padx=(0, 7))
+        ttk.Button(self.file_actions, text="查看导入预览",
                    command=self.preview_import).pack(side=LEFT)
-        ttk.Button(file_review_actions, text="清空项目题录", style="Danger.TButton",
+        ttk.Button(self.file_actions, text="清空项目题录", style="Danger.TButton",
                    command=self.clear_files).pack(side=RIGHT)
         file_table_frame = ttk.Frame(self.file_box)
         file_table_frame.pack(fill=X, pady=(7, 0))
@@ -464,36 +499,6 @@ class WosFilterApp:
         ttk.Label(stat_box, text="无法读取的文件无法确定题录数，计入“失败文件”；PMID 编号列表不算完整题录。",
                   style="Hint.TLabel").pack(anchor=W, pady=(5, 0))
 
-        year_limit = ttk.Frame(workspace)
-        year_limit.pack(fill=X, pady=(10, 0))
-        ttk.Label(year_limit, text="年份范围：").pack(side=LEFT)
-        ttk.Label(year_limit, text="起始").pack(side=LEFT)
-        ttk.Entry(year_limit, width=8, justify="center", textvariable=self.year_start_var).pack(side=LEFT, padx=(4, 8))
-        ttk.Label(year_limit, text="截止").pack(side=LEFT)
-        ttk.Entry(year_limit, width=8, justify="center", textvariable=self.year_end_var).pack(side=LEFT, padx=(4, 8))
-        ttk.Button(year_limit, text="应用年份", command=self.apply_year_scope).pack(side=LEFT)
-        ttk.Label(year_limit, textvariable=self.year_scope_var, style="Hint.TLabel").pack(side=LEFT, padx=12)
-
-        dedupe_bar = ttk.Frame(workspace)
-        dedupe_bar.pack(fill=X, pady=(12, 6))
-        ttk.Label(dedupe_bar, text="去重模式：").pack(side=LEFT)
-        self.dedupe_mode_var = tk.StringVar(value="严格")
-        self.dedupe_mode_combo = ttk.Combobox(dedupe_bar, textvariable=self.dedupe_mode_var,
-                                              values=("严格", "宽松", "期刊", "快速"), state="readonly", width=8)
-        self.dedupe_mode_combo.pack(side=LEFT)
-        self.find_dedupe_button = ttk.Button(dedupe_bar, text="查找重复", command=self.run_dedupe)
-        self.find_dedupe_button.pack(side=LEFT, padx=(8, 4))
-        self.one_click_dedupe_button = ttk.Button(dedupe_bar, text="一键去重", command=self.one_click_dedupe)
-        self.one_click_dedupe_button.pack(side=LEFT, padx=4)
-        ttk.Button(dedupe_bar, text="核查重复组", command=self.open_dedupe_review).pack(side=LEFT, padx=4)
-        ttk.Button(dedupe_bar, text="去重历史", command=self.show_dedupe_history).pack(side=LEFT, padx=4)
-        self.apply_dedupe_button = ttk.Button(dedupe_bar, text="统一去重", command=self.apply_dedupe)
-        self.apply_dedupe_button.pack(side=LEFT, padx=4)
-        ttk.Button(dedupe_bar, text="导出当前题录…", command=self.export_basic).pack(side=RIGHT)
-        ttk.Button(dedupe_bar, text="查看发文分析", command=lambda: self.tabs.select(2)).pack(side=RIGHT, padx=6)
-        self.dedupe_summary_var = tk.StringVar(value="尚未运行去重。")
-        ttk.Label(workspace, textvariable=self.dedupe_summary_var, style="Hint.TLabel").pack(anchor=W)
-
         self._enable_workspace_drop(workspace)
 
         query_box = ttk.LabelFrame(outer, text="2. 原始检索式（唯一主题判断依据）", padding=10)
@@ -505,45 +510,30 @@ class WosFilterApp:
             text="示例：TS=((artificial intelligence OR machine learning) AND education) NOT TS=(medical education)",
             style="Hint.TLabel",
         ).pack(anchor=W, pady=(6, 0))
-        year_row = ttk.Frame(query_box)
-        year_row.pack(fill=X, pady=(8, 0))
-        ttk.Label(year_row, text="发文年份（可选）：").pack(side=LEFT)
-        ttk.Label(year_row, text="起始").pack(side=LEFT)
-        ttk.Entry(year_row, width=8, justify="center", textvariable=self.year_start_var).pack(side=LEFT, padx=(4, 8))
-        ttk.Label(year_row, text="截止").pack(side=LEFT)
-        ttk.Entry(year_row, width=8, justify="center", textvariable=self.year_end_var).pack(side=LEFT, padx=(4, 10))
-        ttk.Label(year_row, text="可只填一侧；年份缺失的记录会保留进入筛选", style="Hint.TLabel").pack(side=LEFT)
+        self.screening_year_control = YearRangeControl(
+            query_box, self.year_start_var, self.year_end_var, on_apply=self.apply_year_scope,
+            label="发文年份", enabled=lambda: not self.running)
+        self.screening_year_control.pack(fill=X, pady=(8, 0))
 
         key_box = ttk.LabelFrame(outer, text="3. API 与运行", padding=10)
         key_box.pack(fill=X, pady=(12, 0))
         key_row = ttk.Frame(key_box)
         key_row.pack(fill=X)
-        self.key_label = ttk.Label(key_row, text="")
+        self.key_label = ttk.Label(key_row, text=(f"API Key：{self.app_dir / DEEPSEEK_API_KEY_FILENAME}"
+                                                 f"（或环境变量 {DEEPSEEK_API_KEY_ENV}）"))
         self.key_label.pack(side=LEFT, fill=X, expand=True)
         ttk.Button(key_row, text="打开 API Key 文件", command=self.open_key_file).pack(side=RIGHT)
 
         settings = ttk.Frame(key_box)
         settings.pack(fill=X, pady=(9, 0))
-        ttk.Label(settings, text="AI 后端：").pack(side=LEFT)
-        self.provider_var = tk.StringVar(value=PROVIDER_HYBRID)
-        self.provider_combo = ttk.Combobox(
-            settings,
-            textvariable=self.provider_var,
-            values=(PROVIDER_HYBRID, PROVIDER_JEV, PROVIDER_DEEPSEEK),
-            state="readonly",
-            width=20,
-        )
-        self.provider_combo.pack(side=LEFT)
-        self.provider_combo.bind("<<ComboboxSelected>>", self._on_provider_changed)
-        ttk.Label(settings, text="  并发数：").pack(side=LEFT)
+        ttk.Label(settings, text="并发数：").pack(side=LEFT)
         self.workers_var = tk.IntVar(value=DEFAULT_WORKERS)
         ttk.Spinbox(settings, from_=1, to=MAX_WORKERS, width=5, textvariable=self.workers_var).pack(side=LEFT)
         ttk.Label(settings, text="  请求超时（秒）：").pack(side=LEFT)
         self.timeout_var = tk.IntVar(value=300)
         ttk.Spinbox(settings, from_=60, to=900, increment=30, width=7, textvariable=self.timeout_var).pack(side=LEFT)
-        self.model_label = ttk.Label(settings, text="", style="Hint.TLabel")
+        self.model_label = ttk.Label(settings, text=f"DeepSeek · {DEEPSEEK_MODEL}", style="Hint.TLabel")
         self.model_label.pack(side=LEFT, padx=10)
-        self._on_provider_changed()
 
         action_row = ttk.Frame(outer)
         action_row.pack(fill=X, pady=(14, 0))
@@ -584,6 +574,12 @@ class WosFilterApp:
         scrollbar.pack(side=RIGHT, fill=Y)
         self.log_text.pack(side=LEFT, fill=X, expand=True)
         self.tabs.pack(fill=BOTH, expand=True)
+        self.loading_frame = ttk.Frame(main, padding=(8, 15))
+        self.loading_status = tk.StringVar()
+        ttk.Label(self.loading_frame, textvariable=self.loading_status,
+                  style="Hint.TLabel", wraplength=650).pack(anchor=W)
+        self.loading_progress = ttk.Progressbar(self.loading_frame, mode="indeterminate", length=170)
+        self.loading_retry = ttk.Button(self.loading_frame, text="重新载入")
 
     def _route_mouse_wheel(self, event: tk.Event) -> str | None:
         """Scroll the page beneath the pointer, including its child controls."""
@@ -624,7 +620,7 @@ class WosFilterApp:
 
     def _refresh_file_table(self) -> None:
         self.file_tree.delete(*self.file_tree.get_children())
-        results = {item["path"]: item for item in self.project_data["file_results"]}
+        results = {item["path"]: item for item in resolved_file_results(self.project_data, self.raw_records)}
         for index, path in enumerate(self.files, 1):
             item = results.get(path)
             if item is None:
@@ -665,7 +661,7 @@ class WosFilterApp:
         messagebox.showinfo("题录文件详情", f"文件：{Path(path).name}\n路径：{path}\n\n{detail}", parent=self.root)
 
     def choose_vocabulary_rules(self) -> None:
-        path = filedialog.askopenfilename(title="选择词汇规则 JSON", filetypes=[("JSON", "*.json")])
+        path = filedialog.askopenfilename(parent=self.root, title="选择词汇规则 JSON", filetypes=[("JSON", "*.json")])
         if not path:
             return
         try:
@@ -701,7 +697,16 @@ class WosFilterApp:
     def _show_import_preview(self) -> None:
         if self.parsed is None:
             return
-        ImportPreviewWindow(self)
+        window = self.import_preview_window
+        if window is not None and window.winfo_exists():
+            if window.project_id == self.project_data["id"]:
+                window.refresh_source()
+                window.deiconify()
+                window.lift()
+                window.focus_set()
+                return
+            window._close()
+        self.import_preview_window = ImportPreviewWindow(self)
 
     def apply_vocabulary_spec(self, spec: dict, *, parent: tk.Widget | None = None) -> bool:
         """Apply edited terms while retaining completed reviews and AI history."""
@@ -738,8 +743,6 @@ class WosFilterApp:
             runs = self.project_data.get("runs", [])
             saved_ai = self.project_data.get("ai_results", {})
             changed_dedupe, changed_ai = vocabulary_impact(before, normalized, runs, set(saved_ai))
-            if runs and not runs[-1]["applied"] and changed_dedupe:
-                raise ValueError("当前有待核查的重复组，且新规则改变了去重匹配字段。请先完成本轮核查。")
             removed_catalog_variants = {}
             for kind in SHARED_KINDS:
                 previous = {_key(row["variant"]) for row in list_merge_pairs(
@@ -757,8 +760,8 @@ class WosFilterApp:
         generation = self.project_data.get("import_generation", 0) + 1
         ai_current = bool(saved_ai and self.project_data.get("ai_import_generation") == generation - 1
                           and set(saved_ai) == {record.record_id for record in self.records}
-                          and self.project_data.get("ai_year_start", "") == self.year_start_var.get()
-                          and self.project_data.get("ai_year_end", "") == self.year_end_var.get())
+                          and (self.project_data.get("ai_year_start", ""), self.project_data.get("ai_year_end", ""))
+                          == self._applied_year_entries())
         self.vocabulary_spec = deepcopy(spec)
         self.project_data.update(vocabulary_spec=self.vocabulary_spec,
                                  auto_keyword=self.auto_keyword_var.get(),
@@ -797,7 +800,7 @@ class WosFilterApp:
             self._remember_merge_catalog()
             self.vos_panel.refresh(quiet=True)
         self._log("合并规则已保存；去重核查和 AI 历史已保留。" +
-                  (" 匹配字段已变化，请重新核查去重。" if changed_dedupe else "") +
+                  (" 匹配字段已变化，请重新运行一键去重。" if changed_dedupe else "") +
                   (" AI 结果已标记需重新分析。" if self.project_data.get("ai_results_stale") else ""))
         return True
 
@@ -806,6 +809,7 @@ class WosFilterApp:
             return
         pairs = {kind: list_merge_pairs(self.raw_records, self.vocabulary_spec,
                                         self.vocabulary_report, kind) for kind in SHARED_KINDS}
+        self.merge_catalog_preview = (self.vocabulary_report, pairs)
         try:
             count = self.shared_vocabulary.remember(
                 self.raw_records, pairs, removed_variants=self._pending_catalog_removals)
@@ -851,14 +855,10 @@ class WosFilterApp:
         return getattr(event, "action", None)
 
     def _add_file_inputs(self, inputs: tuple[str, ...] | list[str], *, source: str) -> None:
+        if self.running:
+            return
         expanded, warnings = expand_bibliography_inputs(inputs)
         existing = {normalized_path_key(path) for path in self.files}
-        new_files = [path for path in expanded if normalized_path_key(path) not in existing]
-        if new_files and self.project_data["runs"] and not self.project_data["runs"][-1]["applied"]:
-            if not messagebox.askyesno("当前去重尚未完成", "新增文件会使当前候选失效。是否放弃本轮未完成的核查并导入？", parent=self.root):
-                return
-            self.project_data["runs"].pop()
-            self._log("新增文件后，已取消未完成的去重候选。")
         added = 0
         duplicates = 0
         added_paths: list[str] = []
@@ -896,12 +896,20 @@ class WosFilterApp:
             return
         if self.files and not messagebox.askyesno("清空项目题录", "将清空当前项目已导入的文件、题录和去重结果。确定继续？", parent=self.root):
             return
+        if self.import_preview_window is not None and self.import_preview_window.winfo_exists():
+            self.import_preview_window.destroy()
+        self.import_preview_window = None
         self.files.clear()
         self.file_tree.delete(*self.file_tree.get_children())
         self.file_notice_var.set("下方会逐项显示已接收文件的来源、题录数与导入状态；双击可核对详情。")
         self.raw_records = []
+        self.year_start_var.set("")
+        self.year_end_var.set("")
+        self.plot_workbench.clear_year_scope()
+        self.plot_workbench.rank_exclusions.clear()
         self.project_data.update(files=[], file_results=[], records=[], warnings=[], excluded_keys=[], runs=[],
-                                 needs_dedupe=True, import_generation=0, ai_results={})
+                                 needs_dedupe=True, import_generation=0, ai_results={}, year_start="", year_end="",
+                                 chart_settings=self._chart_settings())
         self.results = {}
         self.workspace_store.save(self.project_data)
         self._invalidate_import()
@@ -935,6 +943,17 @@ class WosFilterApp:
                 })
                 self._log(f"导入失败 {Path(path).name}：{exc}")
         self.project_data["records"] = [record_to_json(record) for record in self.raw_records]
+        previous = self._observed_year_bounds
+        bounds = publication_year_bounds(self.raw_records)
+        try:
+            selected = self._current_year_scope()
+        except ValueError:
+            selected = None
+        if bounds and (selected == (None, None) or (previous is not None and selected == previous)):
+            start, end = map(str, bounds)
+            self.year_start_var.set(start)
+            self.year_end_var.set(end)
+            self.project_data.update(year_start=start, year_end=end)
         try:
             inherited = self.shared_vocabulary.overlay(self.vocabulary_spec)
             merge_vocabulary(self.raw_records, {
@@ -952,10 +971,14 @@ class WosFilterApp:
         self._refresh_import_state()
         self._remember_merge_catalog()
 
-    def _refresh_import_state(self, *, refresh_chart: bool = True) -> None:
+    def _refresh_import_state(self, *, refresh_chart: bool = True, prepared: PreparedProject | None = None) -> None:
         self._refresh_file_table()
+        self._observed_year_bounds = publication_year_bounds(self.raw_records)
+        for control in (self.workspace_year_control, self.screening_year_control):
+            control.set_bounds(self._observed_year_bounds)
         if not self.raw_records:
             self._normalized_cache_key = None
+            self.merge_catalog_preview = (None, {})
             self.parsed = None
             self.records = []
             self.duplicates = []
@@ -965,27 +988,32 @@ class WosFilterApp:
         else:
             key = (self.project_data["id"], self.project_data.get("import_generation", 0),
                    self.auto_keyword_var.get(), len(self.raw_records))
-            if key != self._normalized_cache_key:
+            if prepared is not None:
+                self._normalized_cache_records = prepared.normalized
+                self._normalized_cache_report = prepared.report
+                self._normalized_cache_doi_conflicts = prepared.conflicts
+                self._normalized_cache_key = key
+            elif key != self._normalized_cache_key:
                 spec = {**self.vocabulary_spec, "autoKeywordVariants": self.auto_keyword_var.get()}
-                normalized, report = merge_vocabulary(self.raw_records, spec)
-                for record in normalized:
-                    record.internal_id = record_key(record)
-                self._normalized_cache_records = normalized
-                self._normalized_cache_report = report
-                self._normalized_cache_doi_conflicts = find_doi_conflicts(normalized)
+                self._normalized_cache_records, self._normalized_cache_report, self._normalized_cache_doi_conflicts = (
+                    normalize_records(self.raw_records, spec, deepcopy(getattr(self, "_saved_vocabulary_changes", []))))
                 self._normalized_cache_key = key
             normalized = self._normalized_cache_records
             self.vocabulary_report = self._normalized_cache_report
             self.doi_conflicts = self._normalized_cache_doi_conflicts
             summaries = [ImportFileSummary(item["path"], item["source"], item["format"], item["success"])
-                         for item in self.project_data["file_results"] if not item.get("failed_files")]
+                         for item in resolved_file_results(self.project_data, self.raw_records)
+                         if not item.get("failed_files")]
             self.parsed = ParsedWos(records=normalized, header="FN Clarivate Web of Science\nVR 1.0",
                                     warnings=list(self.project_data["warnings"]), imports=summaries)
-            self.records = active_records(self.project_data, normalized)
-            self.duplicates = duplicate_entries(self.project_data, normalized)
+            self.records = prepared.retained if prepared is not None else active_records(self.project_data, normalized)
+            self.duplicates = prepared.duplicates if prepared is not None else duplicate_entries(self.project_data, normalized)
             self.import_summary_var.set(
-                f"关键词自动归并 {len(self.vocabulary_report.get('automatic_keyword_groups', []))} 组；"
-                "上方数字按项目全部年份统计。"
+                f"关键词自动归并 {len(self.vocabulary_report.get('automatic_keyword_groups', []))} 组。" +
+                (f" 已阻止 {len(self.vocabulary_report['rejected_author_pairs'])} 条可能混淆姓氏的作者合并，请在合并预览核查。"
+                 if self.vocabulary_report.get("rejected_author_pairs") else "")
+                + (f" 已兼容 {len(self.vocabulary_report['saved_rule_format_changes'])} 处旧规则末尾分隔符。"
+                   if self.vocabulary_report.get("saved_rule_format_changes") else "")
             )
             try:
                 start, end = self._current_year_scope()
@@ -1009,6 +1037,8 @@ class WosFilterApp:
             self._refresh_bibliometrics()
 
     def _on_tab_changed(self, _event: tk.Event | None = None) -> None:
+        if self._project_loading:
+            return
         tab = self.tabs.index(self.tabs.select())
         if self._tab_refresh_timer is not None:
             self.root.after_cancel(self._tab_refresh_timer)
@@ -1043,7 +1073,7 @@ class WosFilterApp:
     def _refresh_source_stats(self) -> None:
         self.source_tree.delete(*self.source_tree.get_children())
         counts: dict[str, dict[str, int]] = {}
-        for item in self.project_data["file_results"]:
+        for item in resolved_file_results(self.project_data, self.raw_records):
             source = item["source"]
             data = counts.setdefault(source, {"uploaded": 0, "success": 0, "failed": 0, "failed_files": 0})
             for field in data:
@@ -1061,7 +1091,7 @@ class WosFilterApp:
 
     def _refresh_literature_list(self) -> None:
         try:
-            start, end = parse_year_range(self.year_start_var.get(), self.year_end_var.get())
+            start, end = self._current_year_scope()
             self.year_scope_var.set(f"年份：{format_year_range(start, end)}；年份缺失者保留")
         except ValueError:
             start = end = None
@@ -1123,32 +1153,29 @@ class WosFilterApp:
         return text.lstrip("\"'([{“‘《〈【—–- ·:：")
 
     def _refresh_dedupe_summary(self) -> None:
-        self.find_dedupe_button.configure(state="normal")
-        self.one_click_dedupe_button.configure(state="normal")
-        self.dedupe_mode_combo.configure(state="readonly")
+        self.one_click_dedupe_button.configure(state="disabled" if self.running else "normal")
         runs = self.project_data["runs"]
         if not runs:
             self.dedupe_summary_var.set("尚未运行去重。")
-            self.apply_dedupe_button.configure(state="disabled")
             return
         run = runs[-1]
         if run["applied"] and self.project_data.get("needs_dedupe", True):
-            self.dedupe_summary_var.set(
-                "合并规则已更新；已移除的重复题录仍保留记录，请按当前模式重新查找并核查新候选。")
-            self.apply_dedupe_button.configure(state="disabled")
+            self.dedupe_summary_var.set("题录、年份范围或合并规则已变更，请重新运行一键去重。")
             return
-        pending = sum(group["status"] == "pending" for group in run["groups"])
-        approved = sum(len(group["record_keys"]) - 1 for group in run["groups"] if group["status"] == "deduped")
-        self.dedupe_summary_var.set(
-            f"本次{PRESET_LABELS[run['preset']]}模式（{format_year_range(*self._run_scope(run))}）："
-            f"候选 {run['candidate_groups']} 组 / {run['candidate_duplicates']} 条重复；"
-            f"待核查 {pending} 组；核查确认 {approved} 条；"
-            f"{'已统一去重' if run['applied'] else '待统一去重'}。"
-        )
-        self.apply_dedupe_button.configure(state="normal" if not pending and not run["applied"] else "disabled")
+        scope = format_year_range(*self._run_scope(run))
+        if run["applied"]:
+            self.dedupe_summary_var.set(
+                f"已完成去重（{scope}），本次排除 {run.get('removed_count', 0):,} 条。"
+                f"保留 {run.get('auto_ignored_conflicts', 0):,} 组 DOI 冲突。"
+            )
+            return
+        self.dedupe_summary_var.set("点击「一键去重」即可更新旧版候选组并应用结果。")
 
     def _current_year_scope(self) -> tuple[int | None, int | None]:
-        return parse_year_range(self.year_start_var.get(), self.year_end_var.get())
+        return parse_year_range(*self._applied_year_entries())
+
+    def _applied_year_entries(self) -> tuple[str, str]:
+        return str(self.project_data.get("year_start") or ""), str(self.project_data.get("year_end") or "")
 
     @staticmethod
     def _run_scope(run: dict) -> tuple[int | None, int | None]:
@@ -1164,31 +1191,27 @@ class WosFilterApp:
         if self.running:
             messagebox.showwarning("分析进行中", "请等待当前分析完成后再调整年份范围。", parent=self.root)
             return
+        entries = self.year_start_var.get().strip(), self.year_end_var.get().strip()
         try:
-            start, end = self._current_year_scope()
+            start, end = parse_year_range(*entries)
         except ValueError as exc:
             messagebox.showwarning("年份范围", str(exc), parent=self.root)
             return
+        if entries == self._applied_year_entries():
+            return
         runs = self.project_data["runs"]
-        if (runs and not runs[-1]["applied"]
-                and self._run_scope(runs[-1]) != (start, end)):
-            if not messagebox.askyesno("切换年份范围", "当前去重候选尚未完成。切换年份会放弃本轮核查，是否继续？", parent=self.root):
-                previous_start, previous_end = self._run_scope(runs[-1])
-                self.year_start_var.set(str(previous_start or ""))
-                self.year_end_var.set(str(previous_end or ""))
-                return
-            runs.pop()
-        if runs and runs[-1]["applied"]:
-            self.project_data["needs_dedupe"] = (
-                self._run_scope(runs[-1]) != (start, end)
-                or runs[-1].get("import_generation", 0) != self.project_data.get("import_generation", 0)
-            )
-        elif not runs:
-            self.project_data["needs_dedupe"] = True
-        self._save_project_view(persist_project=True)
+        ready = bool(runs and runs[-1]["applied"] and self._run_scope(runs[-1]) == (start, end)
+                     and runs[-1].get("import_generation", 0) == self.project_data.get("import_generation", 0))
+        project = {**self.project_data, "year_start": entries[0], "year_end": entries[1], "needs_dedupe": not ready}
+        try:
+            self.workspace_store.save_view(project)
+        except OSError as exc:
+            messagebox.showerror("无法保存年份范围", str(exc), parent=self.root)
+            return
+        self.project_data = project
         self._refresh_literature_list()
         self._refresh_dedupe_summary()
-        self.results = {}
+        self._restore_saved_ai_results()
         self._refresh_bibliometrics()
         self._log(f"年份范围设为 {format_year_range(start, end)}；范围外题录仍保存在项目中。")
 
@@ -1198,11 +1221,9 @@ class WosFilterApp:
                     and self._run_scope(runs[-1]) == (start, end)
                     and runs[-1].get("import_generation", 0) == self.project_data.get("import_generation", 0))
 
-    def _save_project_view(self, *, only_if_view_changed: bool = False,
-                           persist_project: bool = False) -> None:
+    def _save_project_view(self, *, only_if_view_changed: bool = False) -> None:
         updates = {
             "query": self.query_text.get("1.0", END).strip(),
-            "year_start": self.year_start_var.get(), "year_end": self.year_end_var.get(),
             "auto_keyword": self.auto_keyword_var.get(),
             "vocabulary_spec": self.vocabulary_spec,
             "chart_settings": self._chart_settings(), "vos_settings": self.vos_panel.settings(),
@@ -1210,19 +1231,18 @@ class WosFilterApp:
         changed = any(self.project_data.get(key) != value for key, value in updates.items())
         self.project_data.update(updates)
         if changed or not only_if_view_changed:
-            if persist_project:
-                self.workspace_store.save(self.project_data)
-            else:
-                self.workspace_store.save_view(self.project_data)
+            self.workspace_store.save_view(self.project_data)
 
     def _on_close(self) -> None:
-        self._save_project_view()
+        if self._project_ready and not self._project_loading:
+            self._save_project_view()
         self.root.destroy()
 
     def _refresh_project_list(self) -> None:
         self._switching_project = True
         projects = self.workspace_store.list_project_summaries()
         self.project_ids = [project["id"] for project in projects]
+        self._project_names = {project["id"]: project["name"] for project in projects}
         self.project_list.delete(0, END)
         for project in projects:
             self.project_list.insert(END, project["name"])
@@ -1232,44 +1252,74 @@ class WosFilterApp:
             self.project_list.activate(index)
         self._switching_project = False
 
-    def _load_project(self, project_id: str, *, loaded: dict | None = None) -> None:
+    def _open_project_in_background(self, project_id: str) -> None:
+        self._project_loading = True
+        self.running = True
+        self.project_title.configure(text=self._project_names.get(project_id, "文献项目"))
+        self.loading_status.set("正在读取项目…")
+        self.loading_retry.pack_forget()
+        self.loading_progress.pack(anchor=W, pady=(9, 0))
+        self.loading_progress.start()
+        self.tabs.pack_forget()
+        self.loading_frame.pack(fill=BOTH, expand=True)
+        self.project_list.configure(state="disabled")
+
+        def worker():
+            try:
+                prepare_project(
+                    self.workspace_store, self.shared_vocabulary, project_id,
+                    progress=lambda text: self.events.put(("project_progress", text)),
+                    on_ready=lambda prepared: self.events.put(("project_ready", (project_id, prepared))),
+                )
+            except Exception as exc:
+                self.events.put(("project_load_failed", (project_id, str(exc))))
+
+        self.root.after(80, lambda: threading.Thread(target=worker, name="read-project", daemon=True).start())
+
+    def _finish_project_load(self, project_id, prepared):
+        try:
+            self._load_project(project_id, prepared=prepared)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self._project_load_failed(project_id, str(exc))
+            return
+        self._project_loading = False
+        self.running = False
+        self.project_list.configure(state="normal")
+        self.loading_progress.stop()
+        self.loading_frame.pack_forget()
+        self.tabs.pack(fill=BOTH, expand=True)
+        self._refresh_dedupe_summary()
+        self._refresh_project_list()
+        self._on_tab_changed()
+
+    def _project_load_failed(self, project_id, error):
+        self._project_loading = False
+        self.running = False
+        self.project_list.configure(state="normal")
+        self.loading_progress.stop()
+        self.loading_progress.pack_forget()
+        self.loading_status.set(f"项目载入失败。{error}")
+        self.loading_retry.configure(command=lambda: self._open_project_in_background(project_id))
+        self.loading_retry.pack(anchor=W, pady=(10, 0))
+
+    def _load_project(self, project_id: str, *, loaded: dict | None = None,
+                      prepared: PreparedProject | None = None) -> None:
+        if prepared is None:
+            prepared = prepare_project(self.workspace_store, self.shared_vocabulary, project_id, loaded=loaded)
+        self.workspace_store.activate(project_id)
         self._pending_catalog_removals.clear()
         for child in self.root.winfo_children():
             if isinstance(child, ImportPreviewWindow):
                 child.destroy()
-        self.project_data = loaded if loaded is not None else self.workspace_store.load(project_id)
+        self.import_preview_window = None
+        self.project_data = prepared.project
         self._normalized_cache_key = None
-        self.workspace_store.activate(project_id)
         self.files = list(self.project_data["files"])
-        self.raw_records = [record_from_json(item) for item in self.project_data["records"]]
-        if self.project_data.get("citation_backfill_version", 0) < 1:
-            recovered, failures = backfill_citation_fields(self.raw_records)
-            if recovered:
-                self.project_data["records"] = [record_to_json(record) for record in self.raw_records]
-            if not failures:
-                self.project_data["citation_backfill_version"] = 1
-            if recovered or not failures:
-                self.workspace_store.save(self.project_data)
-            if recovered:
-                self._log(f"已从原始导出文件补回 {recovered} 条题录的被引次数，无需重新导入。")
-            if failures:
-                self._log(f"{len(failures)} 个原始文件暂不可读取，相关被引次数未补全。")
-        saved_spec = self.project_data.get("vocabulary_spec", {
-            "countries": [], "organizations": [], "authors": [], "journals": [], "keywords": []})
-        self.vocabulary_spec = saved_spec
-        if "historical_merge_pairs" not in self.project_data:
-            try:
-                self.project_data["historical_merge_pairs"] = historical_snapshot(
-                    self.shared_vocabulary.load())
-            except (OSError, ValueError, KeyError):
-                self.project_data["historical_merge_pairs"] = {}
-            self.workspace_store.save(self.project_data)
-        if not self.project_data.get("runs") and not self.project_data.get("ai_results"):
-            try:
-                self.vocabulary_spec = self.shared_vocabulary.overlay(saved_spec)
-            except (OSError, ValueError, KeyError) as exc:
-                self._log(f"共享合并目录读取失败，已保留项目规则：{exc}")
-        self.project_data["vocabulary_spec"] = self.vocabulary_spec
+        self.raw_records = prepared.raw
+        self.vocabulary_spec = self.project_data["vocabulary_spec"]
+        self._saved_vocabulary_changes = prepared.format_changes
+        for message in prepared.messages:
+            self._log(message)
         self.auto_keyword_var.set(self.project_data.get("auto_keyword", True))
         self.file_notice_var.set("可逐行核对文件名、来源、成功/失败题录与导入状态；双击查看完整路径。")
         self.query_text.delete("1.0", END)
@@ -1277,14 +1327,17 @@ class WosFilterApp:
         self.year_start_var.set(self.project_data.get("year_start", ""))
         self.year_end_var.set(self.project_data.get("year_end", ""))
         self.plot_workbench.load_settings(self.project_data.get("chart_settings", {}))
-        self.vos_panel.restore(self.project_data.get("vos_settings", {}))
+        vos_settings = prepare_vos_settings(self.project_data.get("vos_settings"),
+                                            self.project_data["records"], self.raw_records)
+        self.vos_panel.restore(vos_settings)
         self.results = {}
         self.review_draft = set()
         self.last_output = None
         self.output_button.configure(state="disabled")
         self.review_button.configure(state="disabled")
         self.project_title.configure(text=self.project_data["name"])
-        self._refresh_import_state(refresh_chart=False)
+        self._refresh_import_state(refresh_chart=False, prepared=prepared)
+        self._project_ready = True
         self._restore_saved_ai_results()
         self._refresh_bibliometrics()
         if project_id not in self.project_ids:
@@ -1295,8 +1348,8 @@ class WosFilterApp:
         saved_ai = self.project_data.get("ai_results", {})
         if (saved_ai and not self.project_data.get("ai_results_stale", False)
                 and self.project_data.get("ai_import_generation") == self.project_data.get("import_generation")
-                and self.project_data.get("ai_year_start", "") == self.year_start_var.get()
-                and self.project_data.get("ai_year_end", "") == self.year_end_var.get()
+                and (self.project_data.get("ai_year_start", ""), self.project_data.get("ai_year_end", ""))
+                == self._applied_year_entries()
                 and set(saved_ai) == {record.record_id for record in self.records}):
             try:
                 self.results = {key: Classification.from_dict(value) for key, value in saved_ai.items()}
@@ -1319,9 +1372,13 @@ class WosFilterApp:
         if not selection:
             return
         project_id = self.project_ids[selection[0]]
-        if project_id != self.project_data["id"]:
-            self._save_project_view(only_if_view_changed=True)
-            self._load_project(project_id)
+        if project_id != self.project_data["id"] or self.loading_frame.winfo_manager():
+            if self._project_ready and not self.loading_frame.winfo_manager():
+                self._save_project_view(only_if_view_changed=True)
+            if self._background_projects:
+                self._open_project_in_background(project_id)
+            else:
+                self._load_project(project_id)
 
     def create_project(self) -> None:
         if self.running:
@@ -1330,15 +1387,19 @@ class WosFilterApp:
         if not name:
             return
         try:
-            self._save_project_view(only_if_view_changed=True)
+            if self._project_ready:
+                self._save_project_view(only_if_view_changed=True)
             project = self.workspace_store.create(name)
             self._load_project(project["id"], loaded=project)
+            if self.loading_frame.winfo_manager():
+                self.loading_frame.pack_forget()
+                self.tabs.pack(fill=BOTH, expand=True)
             self.tabs.select(0)
         except ValueError as exc:
             messagebox.showerror("新建项目失败", str(exc), parent=self.root)
 
     def rename_project(self) -> None:
-        if self.running:
+        if self.running or not self._project_ready:
             return
         name = ask_project_name(self.root, "重命名项目", self.project_data["name"])
         if not name:
@@ -1351,7 +1412,7 @@ class WosFilterApp:
             messagebox.showerror("重命名失败", str(exc), parent=self.root)
 
     def delete_project(self) -> None:
-        if self.running:
+        if self.running or not self._project_ready:
             return
         name = self.project_data["name"]
         if not messagebox.askyesno(
@@ -1373,14 +1434,11 @@ class WosFilterApp:
         except (OSError, ValueError) as exc:
             messagebox.showerror("删除项目失败", str(exc), parent=self.root)
 
-    def run_dedupe(self) -> None:
+    def one_click_dedupe(self) -> None:
         if self.running:
             return
         if not self.records:
-            messagebox.showwarning("没有题录", "请先拖入可识别的完整题录文件。", parent=self.root)
-            return
-        if self.project_data["runs"] and not self.project_data["runs"][-1]["applied"]:
-            messagebox.showwarning("上次去重未完成", "请先核查上次的重复组并统一去重。", parent=self.root)
+            messagebox.showwarning("没有题录", "请先导入完整题录文件。", parent=self.root)
             return
         try:
             scoped, start, end = self._scoped_records()
@@ -1390,130 +1448,93 @@ class WosFilterApp:
         if not scoped:
             messagebox.showwarning("年份范围无题录", "当前年份范围内没有可去重的题录。", parent=self.root)
             return
-        preset = next(key for key, label in PRESET_LABELS.items() if label == self.dedupe_mode_var.get())
-        run = new_run(scoped, preset)
-        run["year_start"], run["year_end"] = start, end
-        run["import_generation"] = self.project_data.get("import_generation", 0)
-        if not run["groups"]:
-            run["applied"] = True
-            run["removed_count"] = 0
-            self.project_data["needs_dedupe"] = False
-            self.plot_workbench.scope_var.set(DEDUPE_SCOPE)
-            self.vos_panel.scope_var.set(DEDUPE_SCOPE)
-        self.project_data["runs"].append(run)
-        self.workspace_store.save(self.project_data)
-        self._refresh_dedupe_summary()
-        self._refresh_bibliometrics()
-        self._log(f"{PRESET_LABELS[preset]}模式发现 {run['candidate_groups']} 组候选，疑似重复 {run['candidate_duplicates']} 条。")
-        if run["groups"]:
-            self.open_dedupe_review()
+        history = self.project_data["runs"]
+        source_records = self.parsed.records if self.parsed else self.records
+        generation = self.project_data.get("import_generation", 0)
+        year_entries = self._applied_year_entries()
+        self.running = True
+        self.one_click_dedupe_button.configure(state="disabled")
+        self.dedupe_summary_var.set(f"正在对 {len(scoped):,} 条题录去重…")
 
-    def one_click_dedupe(self) -> None:
-        if self.running or not self.records:
-            return
+        def worker() -> None:
+            try:
+                run = new_automatic_run(
+                    scoped, history=history, source_records=source_records,
+                    progress=lambda preset, count: self.events.put(("dedupe_progress", (preset, count))),
+                )
+                run.update(year_start=start, year_end=end, import_generation=generation)
+                self.events.put(("dedupe_done", (run, year_entries)))
+            except Exception:
+                self.events.put(("dedupe_failed", traceback.format_exc()))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_one_click_dedupe(self, run: dict, year_entries: tuple[str, str]) -> None:
+        self.running = False
+        runs = [old if old["applied"] or old.get("superseded_by") else {**old, "superseded_by": run["id"]}
+                for old in self.project_data["runs"]]
+        project = {**self.project_data, "runs": [*runs, run],
+                   "year_start": year_entries[0], "year_end": year_entries[1]}
+        requested_scope = self._run_scope(run)
         try:
-            scoped, start, end = self._scoped_records()
-        except ValueError as exc:
-            messagebox.showwarning("年份范围", str(exc), parent=self.root)
-            return
-        if not scoped:
-            messagebox.showwarning("年份范围无题录", "当前年份范围内没有可去重的题录。", parent=self.root)
-            return
-        preset = next(key for key, label in PRESET_LABELS.items() if label == self.dedupe_mode_var.get())
-        runs = self.project_data["runs"]
-        pending_run = runs[-1] if runs and not runs[-1]["applied"] else None
-        if pending_run and (pending_run["preset"] != preset or self._run_scope(pending_run) != (start, end)
-                            or pending_run.get("import_generation", 0) != self.project_data.get("import_generation", 0)):
-            messagebox.showwarning("上次去重未完成", "请先完成当前模式和年份范围的核查，再运行其他模式或年份范围。", parent=self.root)
-            return
-        run = pending_run or new_run(scoped, preset)
-        run["year_start"], run["year_end"] = start, end
-        run["import_generation"] = self.project_data.get("import_generation", 0)
-        pending = [group for group in run["groups"] if group["status"] == "pending"]
-        conflicts = sum(group["doi_conflict"] for group in pending)
-        if not messagebox.askyesno(
-            "一键去重",
-            f"将按{PRESET_LABELS[preset]}模式处理 {len(scoped)} 条题录："
-            f"候选 {run['candidate_groups']} 组 / {run['candidate_duplicates']} 条。"
-            f"\n优先保留 WoS 来源，其次保留字段更完整的记录；"
-            f"{conflicts} 组 DOI 冲突将全部保留。\n确认统一应用？",
-            parent=self.root,
-        ):
-            return
+            scope_changed = self._current_year_scope() != requested_scope
+        except ValueError:
+            scope_changed = True
+        project["needs_dedupe"] = scope_changed
         try:
-            accepted, skipped = auto_review_run(run, scoped)
-            removed = apply_review(self.project_data, run)
-        except ValueError as exc:
+            removed = apply_review(project, run)
+            if removed and project.get("ai_results"):
+                project["ai_results_stale"] = True
+            self.workspace_store.save(project)
+        except (OSError, ValueError) as exc:
+            self._refresh_dedupe_summary()
             messagebox.showerror("一键去重失败", str(exc), parent=self.root)
             return
-        if pending_run is None:
-            runs.append(run)
-        run["automatic"] = True
-        self.project_data["needs_dedupe"] = False
-        self.plot_workbench.scope_var.set(DEDUPE_SCOPE)
-        self.vos_panel.scope_var.set(DEDUPE_SCOPE)
-        self.results = {}
-        self.workspace_store.save(self.project_data)
+        self.project_data = project
+        if removed or scope_changed:
+            self.results = {}
+            self.output_button.configure(state="disabled")
+            self.review_button.configure(state="disabled")
+        if not scope_changed:
+            self.plot_workbench.scope_var.set(DEDUPE_SCOPE)
+            self.vos_panel.scope_var.set(DEDUPE_SCOPE)
         self._refresh_import_state()
-        self._log(f"一键去重完成：{PRESET_LABELS[preset]}模式，确认 {accepted} 条，本次实际排除 {removed} 条；"
-                  f"DOI 冲突保留 {skipped} 组。")
+        self._log(f"一键去重完成，本次排除 {removed:,} 条，"
+                  f"保留 {run['auto_ignored_conflicts']:,} 组 DOI 冲突。")
 
-    def open_dedupe_review(self) -> None:
+    def show_dedupe_details(self) -> None:
+        if self.running:
+            return
         if not self.project_data["runs"]:
-            messagebox.showinfo("去重核查", "请先运行查找重复。", parent=self.root)
+            messagebox.showinfo("去重记录", "请先运行一键去重。", parent=self.root)
             return
         run = self.project_data["runs"][-1]
         if not run["groups"]:
-            messagebox.showinfo("去重核查", "本次没有找到重复候选。", parent=self.root)
+            messagebox.showinfo("去重明细", "本次没有找到重复候选。", parent=self.root)
             return
-        DedupeReviewWindow(self, run)
+        DedupeDetailsWindow(self, run)
 
     def show_dedupe_history(self) -> None:
         window = tk.Toplevel(self.root)
         window.title(f"{self.project_data['name']} · 去重历史")
         window.geometry("780x400")
-        tree = ttk.Treeview(window, columns=("time", "mode", "years", "groups", "candidates", "confirmed", "removed", "state"), show="headings")
-        for col, label, width in (("time", "运行时间", 145), ("mode", "模式", 60), ("years", "年份", 100), ("groups", "候选组", 70),
-                                  ("candidates", "疑似重复", 90), ("confirmed", "核查确认", 90),
-                                  ("removed", "实际排除", 90), ("state", "状态", 90)):
+        tree = ttk.Treeview(window, columns=("time", "years", "groups", "conflicts", "removed", "state"), show="headings")
+        for col, label, width in (("time", "运行时间", 155), ("years", "年份", 120), ("groups", "候选组", 90),
+                                  ("conflicts", "DOI 冲突", 100), ("removed", "实际排除", 100), ("state", "状态", 90)):
             tree.heading(col, text=label)
             tree.column(col, width=width, anchor="center")
         tree.pack(fill=BOTH, expand=True, padx=10, pady=10)
         for run in self.project_data["runs"]:
-            confirmed = sum(len(group["record_keys"]) - 1 for group in run["groups"] if group["status"] == "deduped")
-            tree.insert("", END, values=(run.get("created_at", ""), PRESET_LABELS[run["preset"]],
+            state = "待重新去重"
+            if run["applied"]:
+                state = "一键完成" if run.get("automatic") else "已应用"
+            elif run.get("superseded_by"):
+                state = "已由新运行接替"
+            tree.insert("", END, values=(run.get("created_at", ""),
                       format_year_range(*self._run_scope(run)),
-                      run["candidate_groups"], run["candidate_duplicates"], confirmed,
+                      run["candidate_groups"], sum(group["doi_conflict"] for group in run["groups"]),
                       run.get("removed_count", 0),
-                      ("一键完成" if run.get("automatic") else "已应用") if run["applied"] else "核查中"))
-
-    def apply_dedupe(self) -> None:
-        if self.running or not self.project_data["runs"]:
-            return
-        run = self.project_data["runs"][-1]
-        try:
-            if any(group["status"] == "pending" for group in run["groups"]):
-                raise ValueError("仍有重复组待核查。")
-            approved = sum(len(group["record_keys"]) - 1 for group in run["groups"] if group["status"] == "deduped")
-            if not messagebox.askyesno("统一去重", f"已核查全部 {len(run['groups'])} 组。确认从当前项目工作列表中排除 {approved} 条重复题录？原始题录仍会保留。", parent=self.root):
-                return
-            removed = apply_review(self.project_data, run)
-            self.plot_workbench.scope_var.set(DEDUPE_SCOPE)
-            self.vos_panel.scope_var.set(DEDUPE_SCOPE)
-            try:
-                self.project_data["needs_dedupe"] = (
-                    self._run_scope(run) != self._current_year_scope()
-                    or run.get("import_generation", 0) != self.project_data.get("import_generation", 0)
-                )
-            except ValueError:
-                self.project_data["needs_dedupe"] = True
-        except ValueError as exc:
-            messagebox.showwarning("无法统一去重", str(exc), parent=self.root)
-            return
-        self.workspace_store.save(self.project_data)
-        self.results = {}
-        self._refresh_import_state()
-        self._log(f"本次统一去重完成：移除 {removed} 条；当前工作列表 {len(self.records)} 条。")
+                      state))
 
     def export_basic(self) -> None:
         if self.running:
@@ -1576,51 +1597,13 @@ class WosFilterApp:
         viewer.configure(state="disabled")
 
     def open_key_file(self) -> None:
-        provider = self.provider_var.get()
-        if provider == PROVIDER_HYBRID:
-            key_files = (
-                (JEV_API_KEY_FILENAME, JEV_API_KEY_PLACEHOLDER),
-                (DEEPSEEK_API_KEY_FILENAME, DEEPSEEK_API_KEY_PLACEHOLDER),
-            )
-        elif provider == PROVIDER_DEEPSEEK:
-            key_files = ((DEEPSEEK_API_KEY_FILENAME, DEEPSEEK_API_KEY_PLACEHOLDER),)
-        else:
-            key_files = ((JEV_API_KEY_FILENAME, JEV_API_KEY_PLACEHOLDER),)
-        for key_filename, placeholder in key_files:
-            key_path = self.app_dir / key_filename
+        key_path = self.app_dir / DEEPSEEK_API_KEY_FILENAME
+        try:
             if not key_path.exists():
-                key_path.write_text(placeholder, encoding="utf-8")
-            try:
-                os.startfile(key_path)  # type: ignore[attr-defined]
-            except OSError as exc:
-                messagebox.showerror("无法打开", str(exc), parent=self.root)
-                return
-
-    def _on_provider_changed(self, _event: tk.Event | None = None) -> None:
-        provider = self.provider_var.get()
-        if provider == PROVIDER_HYBRID:
-            key_text = (
-                f"API Key：{self.app_dir / JEV_API_KEY_FILENAME} + "
-                f"{self.app_dir / DEEPSEEK_API_KEY_FILENAME}"
-            )
-            model = f"{JEV_MODEL} → {DEEPSEEK_MODEL}"
-            concurrency_hint = (
-                f"建议总并发 16；DeepSeek 复核最多 {DEFAULT_DEEPSEEK_REVIEW_CONCURRENCY}"
-            )
-        elif provider == PROVIDER_DEEPSEEK:
-            key_filename = DEEPSEEK_API_KEY_FILENAME
-            key_environment = DEEPSEEK_API_KEY_ENV
-            key_text = f"API Key：{self.app_dir / key_filename}（或环境变量 {key_environment}）"
-            model = DEEPSEEK_MODEL
-            concurrency_hint = "建议并发 3–8"
-        else:
-            key_filename = JEV_API_KEY_FILENAME
-            key_environment = JEV_API_KEY_ENV
-            key_text = f"API Key：{self.app_dir / key_filename}（或环境变量 {key_environment}）"
-            model = JEV_MODEL
-            concurrency_hint = "建议并发 8–16"
-        self.key_label.configure(text=key_text)
-        self.model_label.configure(text=f"模型：{model}；{concurrency_hint}")
+                key_path.write_text(DEEPSEEK_API_KEY_PLACEHOLDER, encoding="utf-8")
+            os.startfile(key_path)  # type: ignore[attr-defined]
+        except OSError as exc:
+            messagebox.showerror("无法打开", str(exc), parent=self.root)
 
     def start_analysis(self) -> None:
         if self.running:
@@ -1633,7 +1616,7 @@ class WosFilterApp:
             messagebox.showwarning("缺少检索式", "请输入完整的 WOS 检索式。", parent=self.root)
             return
         try:
-            year_start, year_end = parse_year_range(self.year_start_var.get(), self.year_end_var.get())
+            year_start, year_end = self._current_year_scope()
         except ValueError as exc:
             messagebox.showwarning("年份范围", str(exc), parent=self.root)
             return
@@ -1649,29 +1632,11 @@ class WosFilterApp:
         parsed = self.parsed
         records = self.records
         duplicates = self.duplicates
-        provider = self.provider_var.get()
         try:
-            if provider == PROVIDER_HYBRID:
-                jev_key = load_jev_api_key(self.app_dir)
-                deepseek_key = load_deepseek_api_key(self.app_dir)
-                client = HybridClient(
-                    jev=JevClient(api_key=jev_key, timeout=max(60, self.timeout_var.get())),
-                    deepseek=DeepSeekClient(api_key=deepseek_key, timeout=max(60, self.timeout_var.get())),
-                )
-                classify_function = classify_with_hybrid_cache
-                thread_name = "hybrid"
-            elif provider == PROVIDER_DEEPSEEK:
-                api_key = load_deepseek_api_key(self.app_dir)
-                client: Any = DeepSeekClient(api_key=api_key, timeout=max(60, self.timeout_var.get()))
-                classify_function = classify_with_deepseek_cache
-                thread_name = "deepseek"
-            else:
-                api_key = load_jev_api_key(self.app_dir)
-                client = JevClient(api_key=api_key, timeout=max(60, self.timeout_var.get()))
-                classify_function = classify_with_jev_cache
-                thread_name = "jev"
-        except (JevApiKeyError, DeepSeekApiKeyError) as exc:
-            messagebox.showwarning(f"{provider} API Key", str(exc), parent=self.root)
+            api_key = load_deepseek_api_key(self.app_dir)
+            client = DeepSeekClient(api_key=api_key, timeout=max(60, self.timeout_var.get()))
+        except DeepSeekApiKeyError as exc:
+            messagebox.showwarning("DeepSeek API Key", str(exc), parent=self.root)
             self.open_key_file()
             return
         analysis_records, year_excluded, year_unknown = partition_records_by_year(records, year_start, year_end)
@@ -1680,7 +1645,6 @@ class WosFilterApp:
         self.year_end = year_end
         self.year_excluded_count = len(year_excluded)
         self.year_unknown_count = len(year_unknown)
-        self.provider_used = provider
         self.model_used = client.model
         self.results = {
             record.record_id: Classification(
@@ -1704,7 +1668,6 @@ class WosFilterApp:
         self.review_button.configure(state="disabled")
         self.output_button.configure(state="disabled")
         self.start_button.configure(state="disabled")
-        self.provider_combo.configure(state="disabled")
         self.pause_button.configure(state="normal", text="暂停")
         self.cancel_button.configure(state="normal")
         self._clear_log()
@@ -1714,7 +1677,7 @@ class WosFilterApp:
         self._log(f"关键词自动归并 {len(self.vocabulary_report.get('automatic_keyword_groups', []))} 组，"
                   f"修改 {self.vocabulary_report.get('affected_record_count', 0)} 条题录。")
         if self.doi_conflicts:
-            self._log(f"警告：{len(self.doi_conflicts)} 组同题同年 DOI 不同的候选记录已保留，需人工核对。")
+            self._log(f"警告：{len(self.doi_conflicts)} 组同题同年 DOI 不同的候选记录已保留。")
         if year_start is not None or year_end is not None:
             self._log(
                 f"发文年份范围：{year_range}；规则排除 {len(year_excluded)} 条，"
@@ -1725,14 +1688,9 @@ class WosFilterApp:
         for warning in parsed.warnings:
             self._log("警告：" + warning)
         if analysis_records:
-            review_limit = (
-                f"；DeepSeek 复核并发上限 {client.deepseek_max_concurrency}"
-                if provider == PROVIDER_HYBRID else ""
-            )
             self._log(
                 f"开始调用 {self.provider_used} / {self.model_used}；"
-                f"总并发数 {max(1, min(MAX_WORKERS, self.workers_var.get()))}"
-                f"{review_limit}。"
+                f"并发数 {max(1, min(MAX_WORKERS, self.workers_var.get()))}。"
             )
         else:
             self._log("全部记录均已由年份规则处理，无需调用 API。")
@@ -1755,8 +1713,6 @@ class WosFilterApp:
                 analysis_records,
                 query,
                 client,
-                classify_function,
-                thread_name,
                 cache,
                 audit_log,
                 max(1, min(MAX_WORKERS, self.workers_var.get())),
@@ -1769,9 +1725,7 @@ class WosFilterApp:
         self,
         records: list[WosRecord],
         query: str,
-        client: Any,
-        classify_function: Callable[[WosRecord, str, Any, ResultCache, JsonlAuditLog], Classification],
-        thread_name: str,
+        client: DeepSeekClient,
         cache: ResultCache,
         audit_log: JsonlAuditLog,
         workers: int,
@@ -1781,10 +1735,10 @@ class WosFilterApp:
                 self.pause_event.wait()
                 if self.cancel_event.is_set():
                     raise CancelledByUser()
-                result = classify_function(record, query, client, cache, audit_log)
+                result = classify_with_deepseek_cache(record, query, client, cache, audit_log)
                 return record, result
 
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=thread_name) as executor:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="deepseek") as executor:
                 futures = {executor.submit(do_one, record): record for record in records}
                 for future in as_completed(futures):
                     if self.cancel_event.is_set():
@@ -1830,7 +1784,17 @@ class WosFilterApp:
             while processed < 40 and time.monotonic() < deadline:
                 event, payload = self.events.get_nowait()
                 processed += 1
-                if event == "result":
+                if event == "update_result":
+                    self._show_update(payload)
+                elif event == "project_progress":
+                    self.loading_status.set(str(payload))
+                elif event == "project_ready":
+                    project_id, prepared = payload
+                    self._finish_project_load(project_id, prepared)
+                elif event == "project_load_failed":
+                    project_id, error = payload
+                    self._project_load_failed(project_id, error)
+                elif event == "result":
                     record, result = payload  # type: ignore[misc]
                     self.results[record.record_id] = result
                     self._update_progress()
@@ -1841,6 +1805,17 @@ class WosFilterApp:
                     )
                 elif event == "analysis_done":
                     self._analysis_finished(str(payload))
+                elif event == "dedupe_progress":
+                    preset, count = payload
+                    self.dedupe_summary_var.set(f"正在运行{PRESET_LABELS[preset]}去重，处理 {count:,} 条题录…")
+                elif event == "dedupe_done":
+                    run, year_entries = payload  # type: ignore[misc]
+                    self._finish_one_click_dedupe(run, year_entries)
+                elif event == "dedupe_failed":
+                    self.running = False
+                    self._refresh_dedupe_summary()
+                    self._log(str(payload))
+                    messagebox.showerror("一键去重失败", "详细错误已写入运行日志。", parent=self.root)
                 elif event == "cancelled":
                     self._set_idle()
                     self._log("分析已取消；下次使用相同检索式开始时会复用已完成缓存。")
@@ -1852,9 +1827,13 @@ class WosFilterApp:
                     self.project_data["ai_import_generation"] = self.project_data.get("import_generation", 0)
                     self.project_data["ai_results_stale"] = False
                     self._refresh_ai_history_notice()
-                    self.project_data["ai_year_start"] = self.year_start_var.get()
-                    self.project_data["ai_year_end"] = self.year_end_var.get()
+                    self.project_data["ai_year_start"], self.project_data["ai_year_end"] = self._applied_year_entries()
                     self.workspace_store.save(self.project_data)
+                    self.review_draft.clear()
+                    try:
+                        (self.workspace_store.root / self.project_data["id"] / "review_draft.json").unlink(missing_ok=True)
+                    except OSError as exc:
+                        self._log(f"无法清理已完成的复核草稿：{exc}")
                     self.metrics_scope_var.set("AI 筛选相关")
                     self._refresh_bibliometrics()
                     self.tabs.select(2)
@@ -1899,6 +1878,7 @@ class WosFilterApp:
 
     def review_completed(self, excluded_ids: set[str]) -> None:
         uncertain_ids = {record.record_id for record in self.records if self.results[record.record_id].decision == "uncertain"}
+        self.save_review_draft(excluded_ids)
         for record_id in uncertain_ids:
             result = self.results[record_id]
             result.final_decision = "irrelevant" if record_id in excluded_ids else "relevant"
@@ -1906,16 +1886,12 @@ class WosFilterApp:
             if record_id in excluded_ids and not result.exclusion_reason:
                 result.exclusion_reason = "人工复核排除"
         self.review_button.configure(state="disabled")
-        self.review_draft.clear()
-        (self.workspace_store.root / self.project_data["id"] / "review_draft.json").unlink(missing_ok=True)
         self._update_progress()
         self._log(f"人工复核完成：排除 {len(excluded_ids)} 条，其余 {len(uncertain_ids) - len(excluded_ids)} 条纳入相关。")
         self._start_export(self.query_text.get("1.0", END).strip())
 
     def save_review_draft(self, excluded_ids: set[str]) -> None:
-        self.review_draft = set(excluded_ids)
         path = self.workspace_store.root / self.project_data["id"] / "review_draft.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "query": self.query_text.get("1.0", END).strip(),
             "excluded_ids": sorted(excluded_ids),
@@ -1925,7 +1901,8 @@ class WosFilterApp:
             ),
             "saved_at": datetime.now().isoformat(timespec="seconds"),
         }
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.workspace_store._write(path, payload)
+        self.review_draft = set(excluded_ids)
         self._log(f"已保存人工复核进度：勾选排除 {len(excluded_ids)} 条。")
 
     def _load_review_draft(self, query: str) -> None:
@@ -2000,7 +1977,6 @@ class WosFilterApp:
     def _set_idle(self) -> None:
         self.running = False
         self.start_button.configure(state="normal")
-        self.provider_combo.configure(state="readonly")
         self.pause_button.configure(state="disabled", text="暂停")
         self.cancel_button.configure(state="disabled")
 
@@ -2025,39 +2001,45 @@ class WosFilterApp:
         self.log_text.configure(state="disabled")
 
 
-class DedupeReviewWindow:
+class DedupeDetailsWindow:
     def __init__(self, app: WosFilterApp, run: dict) -> None:
-        self.app = app
         self.run = run
-        self.project_id = app.project_data["id"]
         self.records = {record_key(record): record for record in app.parsed.records} if app.parsed else {}
         self.window = tk.Toplevel(app.root)
-        self.window.title(f"{PRESET_LABELS[run['preset']]}模式 · 重复候选核查")
+        self.window.title("去重明细")
         self.window.geometry("1120x720")
         self.window.transient(app.root)
         outer = ttk.Frame(self.window, padding=12)
         outer.pack(fill=BOTH, expand=True)
-        ttk.Label(outer, text="逐组比较题名、作者、年份、DOI 和摘要。选择保留记录后确认去重，或标记为非重复。全部核查完毕后回到工作区点击“统一去重”。",
-                  wraplength=1050, style="Hint.TLabel").pack(anchor=W)
+        stages = run.get("stages", [])
+        summary = " · ".join(f"{PRESET_LABELS[row['preset']]}排除 {row['removed']:,} 条" for row in stages)
+        if summary:
+            ttk.Label(outer, text=summary, style="Hint.TLabel").pack(anchor=W)
+
         body = ttk.Panedwindow(outer, orient="horizontal")
         body.pack(fill=BOTH, expand=True, pady=(10, 0))
         group_box = ttk.LabelFrame(body, text="候选组", padding=5)
-        record_box = ttk.LabelFrame(body, text="组内题录（选中要保留的一条）", padding=5)
+        record_box = ttk.LabelFrame(body, text="组内题录", padding=5)
         body.add(group_box, weight=1)
         body.add(record_box, weight=3)
-        self.group_tree = ttk.Treeview(group_box, columns=("index", "status", "count", "title"), show="headings")
-        for col, label, width in (("index", "组", 40), ("status", "状态", 72), ("count", "候选", 52), ("title", "题名", 220)):
+        self.group_tree = ttk.Treeview(group_box, columns=("index", "rule", "status", "count", "title"), show="headings")
+        for col, label, width in (("index", "组", 40), ("rule", "规则", 55), ("status", "状态", 78), ("count", "候选", 52), ("title", "题名", 185)):
             self.group_tree.heading(col, text=label)
             self.group_tree.column(col, width=width)
+        group_scroll = ttk.Scrollbar(group_box, orient=VERTICAL, command=self.group_tree.yview)
+        self.group_tree.configure(yscrollcommand=group_scroll.set)
+        group_scroll.pack(side=RIGHT, fill=Y)
         self.group_tree.pack(fill=BOTH, expand=True)
         self.group_tree.bind("<<TreeviewSelect>>", self._show_group)
         self.record_tree = ttk.Treeview(record_box, columns=("keep", "source", "year", "title", "doi", "author"), show="headings")
-        for col, label, width in (("keep", "保留", 52), ("source", "数据库", 90), ("year", "年份", 55),
+        for col, label, width in (("keep", "本轮保留", 68), ("source", "数据库", 85), ("year", "年份", 55),
                                   ("title", "题名", 300), ("doi", "DOI", 170), ("author", "作者", 160)):
             self.record_tree.heading(col, text=label)
             self.record_tree.column(col, width=width)
         scroll = ttk.Scrollbar(record_box, orient=VERTICAL, command=self.record_tree.yview)
-        self.record_tree.configure(yscrollcommand=scroll.set)
+        horizontal = ttk.Scrollbar(record_box, orient="horizontal", command=self.record_tree.xview)
+        self.record_tree.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
+        horizontal.pack(side="bottom", fill=X)
         scroll.pack(side=RIGHT, fill=Y)
         self.record_tree.pack(fill=BOTH, expand=True)
         self.record_tree.bind("<<TreeviewSelect>>", self._show_record)
@@ -2067,15 +2049,11 @@ class DedupeReviewWindow:
         self.detail.pack(fill=BOTH, expand=True)
         actions = ttk.Frame(outer)
         actions.pack(fill=X, pady=(9, 0))
-        ttk.Button(actions, text="确认重复，保留选中题录", command=self._confirm_duplicate).pack(side=LEFT)
-        ttk.Button(actions, text="非重复，全部保留", command=self._ignore_group).pack(side=LEFT, padx=8)
-        ttk.Button(actions, text="撤销本组决定", command=self._reset_group).pack(side=LEFT)
         ttk.Button(actions, text="返回工作区", command=self.window.destroy).pack(side=RIGHT)
         self._fill_groups()
         if self.run["groups"]:
             self.group_tree.selection_set(self.run["groups"][0]["id"])
             self._show_group()
-        self.window.grab_set()
 
     def _selected_group(self) -> dict | None:
         selection = self.group_tree.selection()
@@ -2086,10 +2064,10 @@ class DedupeReviewWindow:
         self.group_tree.delete(*self.group_tree.get_children())
         for index, group in enumerate(self.run["groups"], 1):
             primary = self.records.get(group["primary"])
-            status = {"pending": "待核查", "deduped": "确认重复", "ignored": "非重复"}[group["status"]]
+            status = {"pending": "旧版候选", "deduped": "已去重", "ignored": "保留"}[group["status"]]
             if group["doi_conflict"]:
-                status += " ⚠"
-            self.group_tree.insert("", END, iid=group["id"], values=(index, status,
+                status = "DOI 冲突"
+            self.group_tree.insert("", END, iid=group["id"], values=(index, PRESET_LABELS.get(group.get("preset", self.run["preset"]), ""), status,
                                    len(group["record_keys"]), primary.title if primary else ""))
         if selected and self.group_tree.exists(selected[0]):
             self.group_tree.selection_set(selected[0])
@@ -2104,7 +2082,8 @@ class DedupeReviewWindow:
             if not record:
                 continue
             self.record_tree.insert("", END, iid=key, values=(
-                "★" if key == group["primary"] else "", record.source_kind,
+                ("是" if group["status"] == "ignored" or key == group["primary"] else "否")
+                if self.run["applied"] else "", record.source_kind,
                 record.text("PY"), record.title, record.text("DI"), record.text("AU"),
             ))
         self.record_tree.selection_set(group["primary"])
@@ -2116,7 +2095,7 @@ class DedupeReviewWindow:
             return
         record = self.records[selection[0]]
         group = self._selected_group()
-        warning = "⚠ 本组 DOI 不同，请重点核对。\n\n" if group and group["doi_conflict"] else ""
+        warning = "本组题录或其关联记录存在不同 DOI。\n\n" if group and group["doi_conflict"] else ""
         content = (warning + f"题名：{record.title}\n作者：{record.text('AU')}\n年份：{record.text('PY')}\n"
                    f"期刊：{record.text('SO')}\nDOI：{record.text('DI')}\n数据库：{record.source_kind}\n"
                    f"来源文件：{record.source_file}\n\n摘要：{record.abstract or '（无）'}")
@@ -2124,38 +2103,6 @@ class DedupeReviewWindow:
         self.detail.delete("1.0", END)
         self.detail.insert("1.0", content)
         self.detail.configure(state="disabled")
-
-    def _decide(self, status: str) -> None:
-        if self.app.project_data["id"] != self.project_id:
-            messagebox.showerror("项目已切换", "当前核查窗口不属于此项目，请关闭后重新打开。", parent=self.window)
-            return
-        if self.run["applied"]:
-            messagebox.showinfo("已应用", "本次去重已经应用，无法修改核查结果。", parent=self.window)
-            return
-        group = self._selected_group()
-        if not group:
-            return
-        if status == "deduped":
-            selected = self.record_tree.selection()
-            if not selected:
-                messagebox.showwarning("请选择记录", "请选择要保留的一条题录。", parent=self.window)
-                return
-            group["primary"] = selected[0]
-        group["status"] = status
-        self.app.workspace_store.save(self.app.project_data)
-        self.app._refresh_dedupe_summary()
-        self._fill_groups()
-        self._show_group()
-
-    def _confirm_duplicate(self) -> None:
-        self._decide("deduped")
-
-    def _ignore_group(self) -> None:
-        self._decide("ignored")
-
-    def _reset_group(self) -> None:
-        self._decide("pending")
-
 
 class ReviewWindow:
     def __init__(self, app: WosFilterApp, records: list[WosRecord]) -> None:
@@ -2316,9 +2263,12 @@ class ReviewWindow:
             parent=self.window,
         ):
             return
-        excluded = set(self.excluded)
+        try:
+            self.app.review_completed(set(self.excluded))
+        except OSError as exc:
+            messagebox.showerror("无法保存复核进度", str(exc), parent=self.window)
+            return
         self.window.destroy()
-        self.app.review_completed(excluded)
 
     def save_and_close(self) -> None:
         self.app.save_review_draft(self.excluded)
@@ -2355,7 +2305,8 @@ def run_app() -> None:
         root.iconname(APP_TITLE)
     except tk.TclError:
         pass
-    WosFilterApp(root)
+    app = WosFilterApp(root, background_projects=True)
+    root.after(2500, lambda: app.check_updates(manual=False))
     root.mainloop()
 
 

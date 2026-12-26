@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .vos_export import export_saved_vos_map_network
 from .vos_defaults import graph_defaults_path, save_graph_defaults
+from .window_position import center_native
 
 
 def resource_dir() -> Path:
@@ -26,7 +27,7 @@ def viewer_html() -> Path:
     return resource_dir() / "vosviewer_frontend" / "dist" / "index.html"
 
 
-def launch_viewer(data_path: str | Path) -> subprocess.Popen:
+def launch_viewer(data_path: str | Path, *, owner_handle: int = 0) -> subprocess.Popen:
     if not viewer_html().is_file():
         raise RuntimeError("内置 VOSviewer 界面缺失，请重新构建或安装完整发布包。")
     try:
@@ -35,6 +36,7 @@ def launch_viewer(data_path: str | Path) -> subprocess.Popen:
         raise RuntimeError("未安装 pywebview，无法打开内置 VOSviewer 窗口。") from exc
     source = Path(data_path).resolve()
     child_env = os.environ.copy()
+    child_env["MANNUL_VOS_OWNER_HWND"] = str(owner_handle)
     if getattr(sys, "frozen", False):
         command = [sys.executable, "--vosviewer", str(source)]
         child_env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
@@ -151,6 +153,14 @@ def run_viewer(data_path: str | Path) -> None:
     window = webview.create_window("Mannul-dedup · VOS 图谱", str(html),
                                    js_api=_DataBridge(path, graph_defaults_path(get_app_dir())), width=1250, height=840,
                                    min_size=(800, 560), background_color="#F3FAFA")
+    owner = int(os.environ.get("MANNUL_VOS_OWNER_HWND", "0"))
+    if sys.platform == "win32" and owner:
+        def position_window() -> None:
+            form = window.native
+            if form is not None:
+                form.StartPosition = type(form.StartPosition).Manual
+                center_native(form.Handle.ToInt64(), owner)
+        window.events.before_show += position_window
     report = os.environ.get("MANNUL_VOS_SELFTEST_REPORT")
     if report:
         def probe() -> None:
